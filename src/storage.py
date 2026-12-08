@@ -505,8 +505,8 @@ class DataStore:
         try:
             if depth == 0:
                 connection = self._cursor() if readonly else self._connection
-                self._local.tx_connection = connection
                 connection.execute('BEGIN TRANSACTION READ ONLY' if readonly else 'BEGIN TRANSACTION')
+                self._local.tx_connection = connection
                 self._local.readonly = readonly
                 self._local.failed = False
                 self._local.buffers = {}

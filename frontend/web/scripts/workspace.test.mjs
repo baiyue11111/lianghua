@@ -513,8 +513,23 @@ test('paper workspace renders live opening fills and intraday MTM marks',async()
   go({name:'paper'});
   await f.read('apple:paper','paper.report',{});
   const html=f.render().html;
-  for(const token of ['盘中实时','开盘已成交','华泰股份','sh.600308','买入'])
+  for(const token of ['盘中实时','盘中已成交','华泰股份','sh.600308','买入'])
    assert.ok(html.includes(token),token);
   assert.ok(!html.includes('等待策略决策'),'executed live session does not show waiting warning');
+ }finally{go({name:'market'});f.core.dispose()}
+});
+
+test('paper execution diagnostics separate quote delay, receipt delay and order limits',async()=>{
+ const plan={next_session:'2026-12-08',orders:[],submission:{at:'2026-12-08T09:30:00+08:00',
+  reserved_cash:'1200',orders:[],cancelled:[],observations:{A:{received_at:'2026-12-08T09:30:05+08:00',
+  quote:{data_at:'2026-12-08T09:30:02+08:00'}}}}};
+ const row={at:'2026-12-08',source:'sina_best_quote',cash:2000,equity:2000,positions:{},
+  trades:[],executed_plan:plan,cancelled:[{symbol:'A',side:'buy',shares:100,reason:'limit_not_marketable'}]};
+ const f=fixture({'paper.report':{rows:[row],today:row,plan:null}});
+ try{
+  go({name:'paper'});await f.read('apple:paper','paper.report',{});
+  const html=f.render().html;
+  for(const label of ['提交至新报价 2.00–2.00 秒','报价至程序收到 3.00–3.00 秒','超出委托限价 1 笔','交易所停牌及封板状态未核实','提交时冻结 ¥1,200'])
+   assert.ok(html.includes(label),label);
  }finally{go({name:'market'});f.core.dispose()}
 });

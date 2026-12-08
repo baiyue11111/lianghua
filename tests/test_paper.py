@@ -12,6 +12,19 @@ def points(*rows):
     return [{"at": at, "equity": equity} for at, equity in rows]
 
 
+def execute_at_touch(root, *, now, quotes, **kwargs):
+    from datetime import timedelta
+    quotes = {k: {**q, "bid": (q["open"], 2000), "ask": (q["open"], 2000),
+                  "data_at": now.isoformat()} for k, q in quotes.items()}
+    admission = paper.execute_open_quotes(root, now=now, quotes=quotes, **kwargs)
+    assert admission["session"] is None and "submission" in admission["plan"]
+    repeated = paper.execute_open_quotes(root, now=now, quotes=quotes, **kwargs)
+    assert repeated["session"] is None
+    later = now + timedelta(seconds=3)
+    return paper.execute_open_quotes(root, now=later,
+        quotes={k: {**q, "data_at": later.isoformat()} for k, q in quotes.items()}, **kwargs)
+
+
 class PaperLedgerTest(unittest.TestCase):
     def setUp(self):
         self._tmp = TemporaryDirectory()
@@ -27,6 +40,24 @@ class PaperLedgerTest(unittest.TestCase):
         values.update(overrides)
         return paper.record(self.root, **values)
 
+    def test_mark_reads_quotes_only_until_the_shanghai_session_is_settled(self):
+        from datetime import datetime
+        from unittest.mock import Mock, patch
+        from backend import CommandPort
+        port = object.__new__(CommandPort)
+        port._root, port._data, port._paper_job = self.root, object(), {}
+        port._paper_quotes = Mock(return_value={})
+        (self.root / "strategy.json").touch()
+        row = {"at": "2026-12-08", "positions": {"sh.600000": 100}}
+        report = {"config": "strategy.json", "today": row, "rows": [row]}
+        with patch("backend.paper.report", return_value=report), patch("backend.datetime") as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-12-08T16:30:00+08:00")
+            self.assertIsNone(port._paper_state()["live"])
+            port._paper_quotes.assert_not_called()
+            clock.now.return_value = datetime.fromisoformat("2026-12-09T10:00:00+08:00")
+            self.assertIsNone(port._paper_state()["live"])
+            port._paper_quotes.assert_called_once_with(["sh.600000"])
+
     def test_opening_day_is_the_first_row(self):
         report = self.record()
         self.assertEqual(report["paper_start"], "2026-12-02")
@@ -39,6 +70,33 @@ class PaperLedgerTest(unittest.TestCase):
                                            ("2026-12-01", 950_000.0),
                                            ("2026-12-02", 1_000_000.0)))
         self.assertEqual([row["at"] for row in report["rows"]], ["2026-12-02"])
+
+    def test_open_wait_preserves_reservation_until_day_expires(self):
+        from datetime import datetime, timedelta
+        from tests.fee_fixture import settlement
+        now = datetime.fromisoformat("2026-12-03T09:30:01+08:00")
+        sym = "sh.600000"
+        self.record(plan={"as_of": "2026-12-02", "next_session": "2026-12-03",
+                          "created_at": "2026-12-02T18:00:00+08:00",
+                          "orders": [{"side": "buy", "symbol": sym, "shares": 100}]})
+        engine = settlement(1_000_000)
+        args = dict(rules=engine.trade_rules, limits=engine.limits,
+                    liquidity_as_of=now.date() - timedelta(days=1), amount20={sym: 1e8},
+                    volume20={sym: 1e7})
+        waiting = paper.execute_open_quotes(self.root, quotes={}, now=now, **args)
+        self.assertIn("waiting_since", waiting["plan"])
+        later = now + timedelta(seconds=2)
+        admitted = paper.execute_open_quotes(self.root, now=later, quotes={sym: {
+            "date": "2026-12-03", "previous_close": 10, "price": 10, "volume": 5000,
+            "data_at": later.isoformat(), "ask": [10.01, 1000]}}, **args)
+        self.assertGreater(float(admitted["plan"]["submission"]["reserved_cash"]), 1001)
+        expired = paper.execute_open_quotes(self.root, quotes={}, now=later + timedelta(seconds=16), **args)
+        self.assertEqual(expired["session"]["pending"][0]["reason"], "no_fresh_opposite_quote")
+        paper.expire_orders(self.root, later.replace(hour=15))
+        expired = paper.report(self.root)
+        self.assertEqual(expired["session"]["cancelled"][0]["reason"], "day_expired")
+        self.assertEqual(expired["session"]["trades"], [])
+        self.assertEqual(expired["session"]["cash"], 1_000_000)
 
     def test_missed_sessions_are_filled_from_the_next_replay(self):
         self.record()
@@ -223,7 +281,7 @@ class PaperLedgerTest(unittest.TestCase):
             paper.execute_open_quotes(self.root, now=datetime(2026, 12, 3, 9, 24, tzinfo=zone), **kwargs)
 
         # Executes immediately at 09:31 using live opening quote (no EOD download needed).
-        summary = paper.execute_open_quotes(self.root, now=datetime(2026, 12, 3, 9, 31, tzinfo=zone), **kwargs)
+        summary = execute_at_touch(self.root, now=datetime(2026, 12, 3, 9, 31, tzinfo=zone), **kwargs)
         self.assertIsNone(summary["plan"])
         session = summary["session"]
         self.assertEqual(session["at"], "2026-12-03")
@@ -243,15 +301,76 @@ class PaperLedgerTest(unittest.TestCase):
         self.assertEqual(len(paper.report(self.root)["rows"]), 1)
 
         # EOD reconciliation appends close row and clears intraday session.
-        paper.append_close(
-            self.root,
-            {"at": "2026-12-03", "cash": session["cash"], "equity": live["equity"],
-             "positions": session["positions"], "trades": session["trades"]},
-            plan,
-        )
+        paper.close_observed(self.root, summary, session["at"], {"sh.600000": 10.5})
+        self.assertEqual(paper.report(self.root)["rows"][-1]["trades"], session["trades"])
         closed = paper.report(self.root)
         self.assertIsNone(closed["session"])
         self.assertEqual([r["at"] for r in closed["rows"]], ["2026-12-02", "2026-12-03"])
+
+    def test_reserved_order_uses_only_post_submission_depth_and_never_replays_at_close(self):
+        from datetime import datetime, timedelta
+        from tests.fee_fixture import settlement
+
+        sym = "sh.600000"
+        now = datetime.fromisoformat("2026-12-03T10:30:00+08:00")
+        intent = {"symbol": sym, "side": "buy", "shares": 1000}
+        plan = {"as_of": "2026-12-02", "next_session": "2026-12-03",
+                "created_at": "2026-12-02T20:00:00+08:00", "orders": [intent]}
+        self.record(plan=plan)
+        engine = settlement(1_000_000)
+        quote = {"date": plan["next_session"], "open": 9.80, "previous_close": 10,
+                 "price": 10.02, "volume": 10000, "ask": [10.03, 350], "bid": [10.02, 1000]}
+        def tick(at, received):
+            return paper.execute_open_quotes(self.root, rules=engine.trade_rules, limits=engine.limits,
+                    liquidity_as_of=now.date() - timedelta(days=1), amount20={sym: 1e8},
+                    volume20={sym: 1e7}, quotes={sym: {**quote, "data_at": at.isoformat()}}, now=received)
+        admitted = tick(now, now)
+        self.assertGreater(float(admitted["plan"]["submission"]["reserved_cash"]), 10030)
+        later = now + timedelta(seconds=2)
+        self.assertIsNone(tick(now, later)["session"])
+        ready = tick(later, later)
+        session = ready["session"]
+        self.assertEqual([(t["shares"], t["price"]) for t in session["trades"]], [(300, 10.03)])
+        self.assertEqual(session["pending"][0]["shares"], 700)
+        self.assertFalse(session["cancelled"])
+        self.assertEqual(float(session["pending"][0]["reserved_cash"]), 7021)
+        self.assertEqual(tick(later, later)["session"]["cash"], session["cash"])
+        later += timedelta(minutes=10)
+        self.assertEqual(len(tick(later, later)["session"]["trades"]), 1)
+        quote["ask"] = [10.04, 900]
+        later += timedelta(seconds=3)
+        self.assertEqual(tick(later, later)["session"]["pending"][0]["reason"], "limit_not_marketable")
+        quote["ask"] = [10.01, 400]
+        later += timedelta(seconds=3)
+        ready = tick(later, later)
+        session = ready["session"]
+        self.assertEqual(session["pending"][0]["shares"], 300)
+        self.assertEqual(session["trades"][-1]["shares"], 400)
+        self.assertEqual(session["trades"][-1]["commission"], 0)
+        paper.close_observed(self.root, ready, session["at"], {sym: 11.0})
+        closed = paper.report(self.root)["rows"][-1]
+        self.assertEqual(closed["equity"], session["cash"] + 7700)
+        self.assertEqual(closed["trades"], session["trades"])
+        self.assertEqual(closed["cancelled"][-1]["shares"], 300)
+        from protocol import Bar
+        bars = {sym: Bar(sym, now.date(), 9.80, 11.0, 9.80, 11.0, 100000, 1e6)}
+        previous = paper.report(self.root)["rows"][-2]
+        result = paper.compare_close(self.root, previous, closed, engine.trade_rules, engine.limits,
+                                     bars, {sym: 10.0})
+        self.assertEqual(result["fills"], 1)
+        self.assertLess(result["quantity"], 0)
+        self.assertAlmostEqual(result["quantity"] + result["price"] + result["fees"], result["delta"])
+
+
+    def test_missed_session_expires_without_a_fill(self):
+        plan = {"as_of": "2026-12-02", "next_session": "2026-12-03",
+                "orders": [{"symbol": "sh.600000", "side": "buy", "shares": 100}]}
+        self.record(plan=plan)
+        book = paper.report(self.root)
+        paper.close_observed(self.root, book, plan["next_session"], {})
+        row = paper.report(self.root)["rows"][-1]
+        self.assertEqual((row["cash"], row["trades"]), (book["today"]["cash"], []))
+        self.assertEqual(row["cancelled"][0]["reason"], "execution_window_missed")
 
     def test_is_st_name_recognizes_a_share_risk_warning_and_delisting_tags(self):
         for tag in ("*ST尼雅", "ST惠程", "*ST 帅电", "S*ST前锋", "SST万鸿", "PT水仙", "退市商城", "海润退"):
@@ -296,7 +415,7 @@ class PaperLedgerTest(unittest.TestCase):
             quotes=quotes, now=datetime(2026, 12, 3, 9, 31, tzinfo=zone),
         )
         # Opt-in exclude_st=True blocks ST buy, fills normal buy.
-        summary = paper.execute_open_quotes(self.root, exclude_st=True, **common)
+        summary = execute_at_touch(self.root, exclude_st=True, **common)
         self.assertEqual(summary["session"]["positions"], {"sh.600000": 1000})
         self.assertEqual(summary["session"]["cancelled"], [{
             "symbol": "sh.600084", "side": "buy", "shares": 1000, "reason": "st_risk_warning",
@@ -317,7 +436,7 @@ class PaperLedgerTest(unittest.TestCase):
                     "orders": [{"symbol": "sh.600084", "side": "sell", "shares": 1000, "reason": "exit"}],
                 },
             )
-            sold = paper.execute_open_quotes(root2, exclude_st=True, **common)
+            sold = execute_at_touch(root2, exclude_st=True, **common)
             self.assertEqual(sold["session"]["positions"], {})
             self.assertEqual(len(sold["session"]["trades"]), 1)
             self.assertEqual(sold["session"]["trades"][0]["side"], "sell")

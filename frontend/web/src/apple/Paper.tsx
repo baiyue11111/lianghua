@@ -11,12 +11,16 @@ interface PaperTrade {
   shares: number;
   price: number;
   gross_amount: number;
+  quote_at?: string;
+  received_at?: string;
   commission?: number;
   stamp_duty?: number;
   transfer_fee?: number;
   reason?: string;
 }
 interface PaperOrder {symbol: string; side: string; shares: number; reason?: string}
+type WorkingOrder = PaperOrder & {limit: number; reserved_cash: string};
+const orderState: Record<string, string> = {working: "已受理", partially_filled: "部分成交", insufficient_book_depth: "等待更多挂量", limit_not_marketable: "等待限价", no_fresh_opposite_quote: "等待对手报价", day_expired: "收盘到期"};
 interface PaperTarget {
   source_id?: string;
   as_of?: string;
@@ -30,8 +34,13 @@ interface PaperPlan {
   decisions?: {symbol: string; status: string; reason: string}[];
   target?: PaperTarget | null;
   created_at?: string;
+  events?: {at: string; symbol: string; reason: string; shares: number}[];
+  waiting_since?: string;
+  incidents?: {at: string; error: string}[];
+  submission?: {at: string; reserved_cash: string; orders: WorkingOrder[]; cancelled: PaperOrder[]; observations?: Record<string, {received_at: string; quote: {data_at: string}}>};
 }
 interface PaperSession {
+  pending?: WorkingOrder[];
   at: string;
   executed_at: string;
   source?: string;
@@ -69,7 +78,10 @@ interface PaperLive {
   since_start_pct: number | null;
   marks?: Record<string, PaperLiveMark>;
 }
+interface BacktestComparison {pnl: number; delta: number; delta_bps: number; fills: number; quantity?: number; price?: number; fees?: number}
 interface PaperRow {
+  backtest?: BacktestComparison;
+  source?: string;
   at: string;
   equity: number;
   cash?: number;
@@ -97,7 +109,7 @@ interface PaperReport {
   days: number;
 }
 
-type BlotterTab = 'orders' | 'positions' | 'ledger';
+type BlotterTab = 'execution' | 'orders' | 'positions' | 'ledger';
 type LogFilter = 'all' | 'trades' | 'plans';
 
 const BENCHMARKS: {id: string; name: string; color: string}[] = [
@@ -201,6 +213,14 @@ function PlanTimelineBlock({
       <time className="paper-log-time mono">{at}</time>
     </div>
     <div className="paper-log-items">
+      {plan.waiting_since && <div><time>{formatStamp(plan.waiting_since)}</time> · 等待连续交易报价</div>}
+      {plan.events?.map((e,i) => <div key={i}>{formatStamp(e.at)} · {e.symbol} · {orderState[e.reason] ?? e.reason} · 余 {e.shares} 股</div>)}
+      {plan.incidents?.map((incident, i) => <div key={i}><time>{formatStamp(incident.at)}</time> · 执行异常 · {incident.error}</div>)}
+      {plan.submission && <div>
+        <time>{formatStamp(plan.submission.at)}</time> · 提交 {plan.submission.orders.length} 笔 · 当时冻结 ¥{Number(plan.submission.reserved_cash).toLocaleString('zh-CN')}
+        {plan.submission.orders.map((o, i) => <div key={i}>{o.symbol} · {o.side === 'buy' ? '限价买入' : '限价卖出'} {o.shares} 股 · ¥{o.limit}</div>)}
+        {plan.submission.cancelled.map((o, i) => <div key={i}>{o.symbol} · 未受理 · {o.reason}</div>)}
+      </div>}
       {shownOrders.map((o, i) => {
         const isBuy = o.side.toLowerCase() === 'buy';
         return <div className="paper-log-line" key={`${o.symbol}-${i}`}>
@@ -221,6 +241,31 @@ function PlanTimelineBlock({
       {expanded ? '收起委托明细' : `展开全部 ${totalOrders} 条委托（还有 ${hiddenCount} 条 · ${summary.text}）`}
     </button>}
   </div>;
+}
+
+function ExecutionReport({plan, cancelled, trades, complete, comparison, pending}: {
+  pending: WorkingOrder[]; plan: PaperPlan; cancelled: PaperOrder[]; trades: PaperTrade[]; complete: boolean; comparison?: BacktestComparison;
+}) {
+  const submission = plan.submission;
+  const quotes = Object.values(submission?.observations ?? {});
+  const delay = (samples: number[]) => {
+    const valid = samples.filter(n => Number.isFinite(n) && n >= 0);
+    return valid.length ? `${(Math.min(...valid) / 1000).toFixed(2)}–${(Math.max(...valid) / 1000).toFixed(2)} 秒` : '暂无样本';
+  };
+  const count = (reason: string) => cancelled.filter(o => o.reason === reason).length;
+  const results = [
+    ['同单回测', comparison ? `回测成交 ${comparison.fills} 笔 · 回测盈亏 ¥${comparison.pnl.toFixed(2)} · 模拟盈亏 ¥${(comparison.pnl + comparison.delta).toFixed(2)} · 模拟减回测 ¥${comparison.delta.toFixed(2)}（${comparison.delta_bps.toFixed(2)} 基点）` : '暂无同日起始账户与委托的收盘对照'],
+    ...(comparison?.quantity !== undefined && comparison.price !== undefined && comparison.fees !== undefined
+      ? [['差额来源', `成交数量 ¥${comparison.quantity.toFixed(2)} · 成交价格 ¥${comparison.price.toFixed(2)} · 费用 ¥${comparison.fees.toFixed(2)}`]] : []),
+    ['盘口撮合', `${trades.length} 笔成交 · ${pending.length} 笔挂单 · ${count('day_expired')} 笔到期 · ${count('insufficient_book_depth')} 笔因挂量不足撤余单`],
+    ...pending.map(o => [o.symbol, `${o.side === 'buy' ? '买' : '卖'} · 限价 ¥${o.limit} · 余 ${o.shares} 股 · ${o.side === 'buy' ? '冻结 ¥' + Number(o.reserved_cash).toFixed(2) : '冻结 ' + o.shares + ' 股'} · ${orderState[o.reason ?? ''] ?? o.reason ?? '已受理'}`]),
+    ['延迟', `提交至新报价 ${delay(quotes.map(o => Date.parse(o.quote.data_at) - Date.parse(submission!.at)))} · 报价至程序收到 ${delay(quotes.map(o => Date.parse(o.received_at) - Date.parse(o.quote.data_at)))} · 券商回报未测`],
+    ['停牌／涨跌停', `停牌或零量 ${count('suspended_or_zero_volume')} 笔 · 超出委托限价 ${count('limit_not_marketable')} 笔 · 交易所停牌及封板状态未核实`],
+    ['资金占用', submission ? `提交时冻结 ¥${Number(submission.reserved_cash).toLocaleString('zh-CN', {maximumFractionDigits: 2})} · 余额不足 ${count('insufficient_cash')} 笔` : '尚无冻结记录'],
+    ['盘中异常', `采样超时 ${count('quote_timeout')} 笔 · 缺有效对手报价 ${count('no_fresh_opposite_quote')} 笔 · 错过执行 ${count('execution_window_missed')} 笔 · 异常日志 ${plan.incidents?.length ?? 0} 条`],
+  ];
+  return <table className="tbl paper-tbl"><thead><tr><th>执行诊断</th><th>{plan.next_session} · {complete ? '已执行完毕' : '执行中'}</th></tr></thead>
+    <tbody>{results.map(([label, value], i) => <tr key={i}><th scope="row">{label}</th><td style={{whiteSpace:'normal'}}>{value}</td></tr>)}</tbody></table>;
 }
 
 export default function Paper() {
@@ -340,7 +385,10 @@ export default function Paper() {
     return entries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   }, [activePositions, liveMarks]);
 
-  const tab: BlotterTab = tabOverride ?? (session && held.length > 0 && !plan?.orders.length ? 'positions' : 'orders');
+  const latest = session ?? rows[rows.length - 1];
+  const pendingExecution = plan && (plan.submission || plan.waiting_since || plan.incidents?.length) ? plan : null;
+  const executionPlan = pendingExecution ?? (latest?.source === 'sina_best_quote' || latest?.source === 'no_execution' ? latest.executed_plan : null);
+  const tab: BlotterTab = tabOverride ?? (executionPlan ? 'execution' : session && held.length > 0 && !plan?.orders.length ? 'positions' : 'orders');
 
   const exposure = equity && cash !== null && equity > 0 ? Math.max(0, Math.min(1, (equity - cash) / equity)) : null;
   const planWeights = plan?.target?.weights ?? null;
@@ -469,7 +517,7 @@ export default function Paper() {
 
         <div className="card paper-kpi">
           <div className="paper-kpi-head">
-            <span className="paper-kpi-label">{session && !plan ? '今日开盘执行' : '下日委托'}</span>
+            <span className="paper-kpi-label">{session && !plan ? '今日委托结果' : '下日委托'}</span>
             <span className="faint mono" style={{fontSize: 11}}>{session && !plan ? session.at : (plan?.next_session ?? '')}</span>
           </div>
           <div className="paper-kpi-val num">
@@ -477,7 +525,7 @@ export default function Paper() {
               : !plan ? '等待策略决策' : nextSummary!.text}
           </div>
           <div className="paper-kpi-foot">
-            {session && !plan ? `开盘已成交 · 15:00 收盘后终算`
+            {session && !plan ? `委托已处理 · 15:00 收盘后终算`
               : !plan ? '收盘后自动生成'
               : nextExposure !== null ? `目标敞口 ${percent(nextExposure)} · ${plan.orders.length} 笔`
               : plan.orders.length ? `共 ${plan.orders.length} 笔委托` : '空仓观望 · 无委托'}
@@ -518,6 +566,7 @@ export default function Paper() {
                 value={tab}
                 onChange={next => { setTabOverride(next); setQuery(''); }}
                 options={[
+                  {value: 'execution', label: '执行诊断'},
                   {value: 'orders', label: `下日委托 (${plan?.orders.length ?? 0})`},
                   {value: 'positions', label: `当前持仓 (${held.length})`},
                   {value: 'ledger', label: `历史净值 (${rows.length})`},
@@ -526,8 +575,14 @@ export default function Paper() {
             </div>}
           >
             <div className="paper-scroll">
+              {tab === 'execution' && (executionPlan
+                ? <ExecutionReport plan={executionPlan} trades={pendingExecution ? [] : latest?.trades ?? []}
+                    cancelled={pendingExecution ? pendingExecution.submission?.cancelled ?? [] : latest?.cancelled ?? []}
+                    comparison={!pendingExecution && !session ? rows[rows.length - 1]?.backtest : undefined}
+                    pending={session?.pending ?? pendingExecution?.submission?.orders ?? []} complete={!pendingExecution && !session?.pending?.length} />
+                : <Empty>暂无盘口执行记录</Empty>)}
               {tab === 'orders' && (
-                session && !plan ? <Empty>{`${session.at} 开盘委托已执行 · 15:00 收盘后生成下一交易日计划`}</Empty>
+                session && !plan ? <Empty>{`${session.at} 盘中委托已处理 · 15:00 收盘后生成下一交易日计划`}</Empty>
                   : !plan ? <Empty>等待策略决策</Empty>
                   : !plan.orders.length && !(plan.decisions?.length)
                     ? <Empty>适用交易日 {plan.next_session} · 什么都不做 · 无委托</Empty>
@@ -698,7 +753,7 @@ export default function Paper() {
               <article className="paper-log-entry is-live">
                 <div className="paper-log-head">
                   <div className="paper-log-title">
-                    <Tag tone="green">开盘已成交</Tag>
+                    <Tag tone="green">{sessionTrades.length ? '盘中已成交' : '无成交'}</Tag>
                     <time className="mono paper-log-day">{session.at}</time>
                   </div>
                   <div className="paper-log-eq num">
@@ -712,7 +767,7 @@ export default function Paper() {
                     return <div className="paper-log-line" key={`lt-${i}`}>
                       <Tag tone={isBuy ? 'red' : 'green'}>{isBuy ? '买入' : '卖出'}</Tag>
                       <span className="mono paper-sym">{t.symbol}</span>
-                      <span className="num">{t.shares.toLocaleString('zh-CN')} 股 × ¥{t.price}</span>
+                      <span className="num">{t.shares.toLocaleString('zh-CN')} 股 × ¥{t.price}</span>{t.quote_at && <time>盘口 {formatStamp(t.quote_at)}</time>}
                       <span className="muted num">成交额 ¥{t.gross_amount.toLocaleString('zh-CN', {maximumFractionDigits: 0})}</span>
                     </div>;
                   })}
@@ -725,7 +780,7 @@ export default function Paper() {
                     <span className="num">剩余 {o.shares.toLocaleString('zh-CN')} 股</span>
                     {o.reason && <span className="faint paper-reason">{o.reason}</span>}
                   </div>)}
-                  {!sessionTrades.length && <div className="paper-log-empty">开盘无委托成交 · 实时盯市中</div>}
+                  {!sessionTrades.length && <div className="paper-log-empty">本次无成交 · 实时盯市中</div>}
                 </div>}
                 {session.executed_plan && logFilter !== 'trades' && (
                   <details className="paper-log-sub">
@@ -770,7 +825,7 @@ export default function Paper() {
                 <div className="paper-log-head">
                   <div className="paper-log-title">
                     <time className="mono paper-log-day">{row.at}</time>
-                    <span className="muted">账户结算</span>
+                    <span className="muted">账户结算{row.source === "sina_best_quote" ? " · 盘口模拟" : row.source === "no_execution" ? " · 未执行" : row.trades?.length ? " · 历史成交模型" : ""}</span>
                   </div>
                   <div className="paper-log-eq num">
                     <span>{money(row.equity)}</span>
@@ -784,7 +839,7 @@ export default function Paper() {
                     return <div className="paper-log-line" key={`tr-${i}`}>
                       <Tag tone={isBuy ? 'red' : 'green'}>{isBuy ? '买入' : '卖出'}</Tag>
                       <span className="mono paper-sym">{t.symbol}</span>
-                      <span className="num">{t.shares.toLocaleString('zh-CN')} 股 × ¥{t.price}</span>
+                      <span className="num">{t.shares.toLocaleString('zh-CN')} 股 × ¥{t.price}</span>{t.quote_at && <time>盘口 {formatStamp(t.quote_at)}</time>}
                       <span className="muted num">成交额 ¥{t.gross_amount.toLocaleString('zh-CN')}</span>
                     </div>;
                   })}

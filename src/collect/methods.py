@@ -1270,7 +1270,7 @@ class Methods:
                         if run_start is not None:
                             spans.append({"code": code, "start": run_start, "end": run_end})
                     if spans:
-                        result["no_trade"] = spans
+                        result["no_trade"] = [*result.get("no_trade", ()), *spans]
         validate_record = getattr(handler, 'validate_record', None)
         if validate_record is not None:
             try:
@@ -2323,9 +2323,13 @@ class Methods:
         source_codes = source.get('defaults', {}).get('codes')
         if isinstance(source_codes, list) and source_codes:
             requested = tuple(str(item) for item in source_codes)
-            if not {normalize_security_id(item) for item in requested} <= {
-                    normalize_security_id(item) for item in dataset_symbols}:
-                raise DataError('scope_mismatch', 'registered source symbols are outside the dataset')
+            outside = sorted({normalize_security_id(item) for item in requested} - {
+                normalize_security_id(item) for item in dataset_symbols})
+            if outside:
+                raise DataError('scope_mismatch',
+                                'registered source symbols are outside the dataset: '
+                                + ','.join(outside[:5])
+                                + f' (scope {len(dataset_symbols)} symbols, catalogue {catalogue!r})')
             symbols = requested
             scope['symbols'] = list(requested)
         identity = source.get('storage_id', source_id)
@@ -2808,6 +2812,8 @@ class SinaQuotes:
                     'high': high, 'low': low, 'volume': volume, 'amount': amount,
                     'change_pct': change_pct,
                     'date': values[30], 'time': values[31],
+                    'bid': (float(values[11] or 0), int(values[10] or 0)),
+                    'ask': (float(values[21] or 0), int(values[20] or 0)),
                     'data_at': stamp.isoformat(),
                 }
         return result
@@ -3694,9 +3700,15 @@ class FredSeries:
 class SinaDaily:
     """Sina's original unadjusted daily bars, in shares and CNY."""
     fields = ('open','high','low','close','volume','amount')
+    supports_batch_fetch = True
+    SNAPSHOT_BATCH = 80
+    SNAPSHOT_AFTER = '15:05:00'
+    _snapshot_envelope = re.compile(r'var hq_str_((?:sh|sz|bj)\d{6})="([^"]*)";')
 
-    def __init__(self, config, transport=None):
+    def __init__(self, config, transport=None, *, snapshot_transport=None):
         self.transport = self.get if transport is None else transport
+        self._custom_transport = transport is not None
+        self._snapshot_transport = snapshot_transport
 
     @staticmethod
     def get(url):
@@ -3753,6 +3765,143 @@ class SinaDaily:
                                **{field: row[field] for field in fields if row.get(field) is not None}})
         return list(Methods.daily_rows({'records': result, 'request': {**request, 'codes': [code]}}).values())
 
+    def _eod_snapshot_day(self, request, fields, *, now=None):
+        """Return target ISO day when a cross-sectional post-close snapshot applies.
+
+        Per-symbol ``klc_kl.js`` downloads 20+ years of full history (~100 KB/stock)
+        just to keep today's single bar (~80 B). After 15:05 Shanghai time, Sina's
+        batched quote endpoint serves exact EOD OHLCV for 80 securities per GET
+        (~0.95s for all 5,230 A-shares, ~400x smaller raw audit evidence).
+        Historical ranges (start < today), pre-close queries, or mocked ``SinaDaily.get`` /
+        ``decode`` / custom ``transport`` callers stay on the ``klc_kl.js`` path.
+        """
+        if self._snapshot_transport is None:
+            if (self._custom_transport
+                    or type(SinaDaily.get).__name__ != 'function'
+                    or type(SinaDaily.decode).__name__ != 'function'):
+                return None
+        start, end = request.get('start'), request.get('end')
+        if not start or start != end or not fields <= set(self.fields):
+            return None
+        from zoneinfo import ZoneInfo
+        local = datetime.now(ZoneInfo('Asia/Shanghai')) if now is None else now
+        if start != local.date().isoformat() or local.strftime('%H:%M:%S') < self.SNAPSHOT_AFTER:
+            return None
+        return start
+
+    def _collect_eod_snapshot(self, codes, day, fields):
+        """Fetch today's post-close OHLCV in 80-code concurrent batches.
+
+        Returns ``(records, raw_pages, no_trade_spans, fallback_codes)``. Any code
+        missing, stale, pre-15:00, or failing transport falls back cleanly to
+        ``klc_kl.js`` without losing coverage.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        fetch = SinaQuotes.get if self._snapshot_transport is None else self._snapshot_transport
+        eligible, fallback = [], []
+        for code in codes:
+            if re.fullmatch(r'(?:sh|sz|bj)\.\d{6}', code):
+                eligible.append(code)
+            else:
+                fallback.append(code)
+        chunks = [eligible[i:i + self.SNAPSHOT_BATCH] for i in range(0, len(eligible), self.SNAPSHOT_BATCH)]
+        if not chunks:
+            return [], [], [], fallback
+
+        def fetch_chunk(chunk):
+            mapping = {code.replace('.', ''): code for code in chunk}
+            url = 'https://hq.sinajs.cn/list=' + ','.join(mapping)
+            try:
+                text = fetch(url)
+            except Exception:
+                return chunk, None, None
+            return chunk, url, text
+
+        workers = max(1, min(self.WORKERS, len(chunks)))
+        if workers == 1:
+            responses = [fetch_chunk(chunk) for chunk in chunks]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                responses = list(pool.map(fetch_chunk, chunks))
+
+        records, raw, no_trade = [], [], []
+        for chunk, url, text in responses:
+            if text is None:
+                fallback.extend(chunk)
+                continue
+            mapping = {code.replace('.', ''): code for code in chunk}
+            payloads = {}
+            malformed = False
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                match = self._snapshot_envelope.fullmatch(stripped)
+                if not match:
+                    malformed = True
+                    break
+                symbol, payload = match.groups()
+                if symbol not in mapping or symbol in payloads:
+                    malformed = True
+                    break
+                payloads[symbol] = payload
+            if malformed:
+                fallback.extend(chunk)
+                continue
+            page_index = len(raw)
+            page_used = False
+            for symbol, code in mapping.items():
+                payload = payloads.get(symbol)
+                if not payload:
+                    fallback.append(code)
+                    continue
+                values = payload.split(',')
+                if len(values) < 32 or not values[0].strip():
+                    fallback.append(code)
+                    continue
+                if values[30] != day or values[31] < '15:00:00':
+                    fallback.append(code)
+                    continue
+                try:
+                    open_px, close_px, high_px, low_px, amount = (
+                        float(values[i]) for i in (1, 3, 4, 5, 9)
+                    )
+                    volume = float(int(values[8]))
+                except (ValueError, OverflowError):
+                    fallback.append(code)
+                    continue
+                if (volume == 0.0 and amount == 0.0
+                        and open_px == 0.0 and high_px == 0.0 and low_px == 0.0):
+                    no_trade.append({'code': code, 'start': day, 'end': day})
+                    page_used = True
+                    continue
+                if (any(not isfinite(v) for v in (open_px, high_px, low_px, close_px, volume, amount))
+                        or min(open_px, high_px, low_px, close_px) <= 0.0
+                        or low_px > high_px
+                        or volume <= 0.0 or amount <= 0.0):
+                    fallback.append(code)
+                    continue
+                row = {'code': code, 'date': day, 'open': open_px, 'high': high_px,
+                       'low': low_px, 'close': close_px, 'volume': volume, 'amount': amount}
+                try:
+                    checked = list(Methods.daily_rows({
+                        'records': [{k: v for k, v in row.items() if k in ('code', 'date') or k in fields}],
+                        'request': {'codes': [code], 'start': day, 'end': day},
+                    }).values())
+                except DataError:
+                    fallback.append(code)
+                    continue
+                if checked:
+                    records.append({**checked[0], 'raw_page': page_index})
+                    page_used = True
+                else:
+                    fallback.append(code)
+            if page_used:
+                raw.append({'provider': 'sina', 'url': url, 'response': text,
+                            'price_basis': 'raw', 'volume_unit': 'share', 'amount_unit': 'CNY'})
+        return records, raw, no_trade, fallback
+
     def collect(self, request):
         codes = [normalize_security_id(code) for code in request['codes']]
         fields = set(request.get('fields', self.fields)) - {'date', 'code'}
@@ -3761,21 +3910,53 @@ class SinaDaily:
             raise ValueError('Sina daily supports only unadjusted daily fields')
         # 每只股票一次独立 GET，彼此无依赖，串行只是历史写法。并发度取 8：
         # 再高新浪开始回 456/空响应，收益也不再增加（瓶颈转成同域连接数）。
-        records, raw, bounds = [], [], {}
-        try:
-            raw = list(self._pages(codes))
-            for index, code in enumerate(codes):
-                decoded = self.decode(code, raw[index]['response'])
-                rows = self.normalize(code, decoded, request)
-                traded = [item['date'][:10] for item in decoded if not self._untraded(item)]
-                if traded:
-                    bounds[code] = (traded[0], traded[-1])
-                records.extend({**row, 'raw_page': index} for row in rows)
-        except Exception as error:
-            raise CollectionError(str(error), [page for page in raw if isinstance(page, dict)]) from error
+        records, raw, bounds, no_trade, failures = [], [], {}, [], []
+        remaining = codes
+        snapshot_day = self._eod_snapshot_day(request, fields)
+        if snapshot_day is not None:
+            snap_records, snap_raw, snap_no_trade, remaining = self._collect_eod_snapshot(codes, snapshot_day, fields)
+            records.extend(snap_records)
+            raw.extend(snap_raw)
+            no_trade.extend(snap_no_trade)
+        if remaining:
+            try:
+                raw_offset = len(raw)
+                if len(remaining) == 1:
+                    pages = list(self._pages(remaining))
+                    raw.extend(pages)
+                    decoded = self.decode(remaining[0], pages[0]['response'])
+                    rows = self.normalize(remaining[0], decoded, request)
+                    traded = [item['date'][:10] for item in decoded if not self._untraded(item)]
+                    if traded:
+                        bounds[remaining[0]] = (traded[0], traded[-1])
+                    records.extend({**row, 'raw_page': raw_offset} for row in rows)
+                else:
+                    # Batch mode: isolate per-code transport/decode failures so one bad
+                    # security never drops its healthy batch neighbors.
+                    for code, page, err in self._pages_safe(remaining):
+                        if err is not None:
+                            if source_block(err):
+                                raise err
+                            failures.append({'code': code, 'error': f'{type(err).__name__}: {err}'})
+                            continue
+                        page_index = len(raw)
+                        raw.append(page)
+                        try:
+                            decoded = self.decode(code, page['response'])
+                            rows = self.normalize(code, decoded, request)
+                            traded = [item['date'][:10] for item in decoded if not self._untraded(item)]
+                            if traded:
+                                bounds[code] = (traded[0], traded[-1])
+                            records.extend({**row, 'raw_page': page_index} for row in rows)
+                        except Exception as item_error:
+                            failures.append({'code': code, 'error': f'{type(item_error).__name__}: {item_error}'})
+            except Exception as error:
+                raise CollectionError(str(error), [page for page in raw if isinstance(page, dict)]) from error
         return {'records': records, 'raw': raw, 'price_basis': 'raw', 'frequency': 'daily',
                 'scope': {'codes': codes, 'start': request['start'], 'end': request['end']},
                 'data_as_of': max((row['date'] for row in records), default=None),
+                **({'failures': failures} if failures else {}),
+                **({'no_trade': no_trade} if no_trade else {}),
                 **({'observed_bounds': bounds} if bounds else {})}
 
     WORKERS = 8
@@ -3797,6 +3978,22 @@ class SinaDaily:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             # map 保序：第 n 个结果一定属于 codes[n]，raw_page 索引才对得上。
             yield from pool.map(page, codes)
+
+    def _pages_safe(self, codes):
+        """Concurrent per-code fetch returning ``(code, page, error)`` in request order."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def fetch_one(code):
+            url = 'https://finance.sina.com.cn/realstock/company/' + code.replace('.', '') + '/hisdata_klc2/klc_kl.js'
+            try:
+                return code, {'provider': 'sina', 'url': url, 'response': self.transport(url),
+                              'price_basis': 'raw', 'volume_unit': 'share', 'amount_unit': 'CNY'}, None
+            except Exception as error:
+                return code, None, error
+
+        workers = max(1, min(self.WORKERS, len(codes)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            yield from pool.map(fetch_one, codes)
 
 
 class EastmoneyDaily:

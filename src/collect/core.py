@@ -12,7 +12,7 @@ from copy import deepcopy
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from protocol import DataError, Filter, SQLQuery, TableDef, TableQuery, _calendar_facts, _calendar_covers
-from .methods import source_block
+from .methods import DEFAULT_METHODS, source_block
 
 # A job has three states and one outcome. "How it ended" is not a state: nothing
 # leaves ``finished``, so folding six outcomes into the state set would only add
@@ -596,25 +596,59 @@ class Collect:
                                 self._state('collection_schedules', key, plan)
                             running['job_id'] = job['job_id']
                     self._transition(job, 'submit', phase='fetch')
+            handlers = getattr(self.methods, 'handlers', None) or {}
+            handler = handlers.get(source.get('method'), DEFAULT_METHODS.get(source.get('method')))
+            batch_fetch = bool(split and getattr(handler, 'supports_batch_fetch', False))
+            effective_size = (max(size, 500)
+                              if batch_fetch and missing is not None and codes
+                              and all(len(missing.get(c) or ()) == 1 for c in codes)
+                              else size)
             done = 0
-            for batch in self._batches(codes, size, request, missing, starts):
+            for batch in self._batches(codes, effective_size, request, missing, starts):
                 job['phase'] = 'fetch'
                 packets = []
                 fetch_started = time.monotonic()
-                for code in batch:
-                    if job['job_id'] in self._cancelled:
-                        raise RuntimeError('collection cancelled before publish')
-                    unit = {**request, **({'codes': [code]} if code is not None else {})}
-                    packet = None
-                    try:
-                        done += 1
+                if batch_fetch and len(batch) > 1 and all(code is not None for code in batch):
+                    groups: list[tuple[str | None, str | None, list[str]]] = []
+                    for code in batch:
                         if missing is not None:
                             days = missing[code]
-                            unit['start'], unit['end'] = days[0], days[-1]
+                            span = (days[0], days[-1])
                         elif starts is not None:
                             if not starts.get(code):
-                                raise ValueError('collection start is unknown; provide a range or a registered listing date')
-                            unit['start'] = starts[code]
+                                span = ('__missing_start__', None)
+                            else:
+                                span = (starts[code], request.get('end'))
+                        else:
+                            span = (request.get('start'), request.get('end'))
+                        if groups and groups[-1][0] == span[0] and groups[-1][1] == span[1] and span[0] != '__missing_start__':
+                            groups[-1][2].append(code)
+                        else:
+                            groups.append((span[0], span[1], [code]))
+                else:
+                    groups = [(None, None, [code]) for code in batch]
+                for g_start, g_end, group in groups:
+                    if job['job_id'] in self._cancelled:
+                        raise RuntimeError('collection cancelled before publish')
+                    single = len(group) == 1
+                    code = group[0] if single else None
+                    unit = {**request, **({'codes': list(group)} if group != [None] else {})}
+                    packet = None
+                    try:
+                        done += len(group)
+                        if single:
+                            if missing is not None:
+                                days = missing[code]
+                                unit['start'], unit['end'] = days[0], days[-1]
+                            elif starts is not None:
+                                if not starts.get(code):
+                                    raise ValueError('collection start is unknown; provide a range or a registered listing date')
+                                unit['start'] = starts[code]
+                        else:
+                            if g_start is not None:
+                                unit['start'] = g_start
+                            if g_end is not None:
+                                unit['end'] = g_end
                         packet = self.methods.fetch(source, unit)
                         self.methods.validate(packet)
                         failures = packet.get('failures', [])
@@ -622,15 +656,33 @@ class Collect:
                                 or not item.get('error') for item in failures):
                             raise ValueError('packet failures must be a list of errors')
                         if missing is not None:
-                            wanted = set(days)
-                            packet = {**packet, 'records': [row for row in packet['records']
-                                      if row['date'] in wanted]}
+                            if single:
+                                wanted = set(days)
+                                packet = {**packet, 'records': [row for row in packet['records']
+                                          if row['date'] in wanted]}
+                            else:
+                                wanted_by_code = {self.methods._code_key(c): set(missing[c]) for c in group}
+                                packet = {**packet, 'records': [
+                                    row for row in packet['records']
+                                    if row['date'] in wanted_by_code.get(self.methods._code_key(row['code']), ())
+                                ]}
                         packets.append(packet)
                         job['failures'].extend(failures)
-                        if not packet['records'] and not failures and code is not None:
-                            job['empty_codes'].append(code)
+                        if single:
+                            if not packet['records'] and not failures and code is not None:
+                                job['empty_codes'].append(code)
+                        else:
+                            got = {self.methods._code_key(row['code']) for row in packet['records']}
+                            failed_codes = {self.methods._code_key(item['code']) for item in failures if item.get('code')}
+                            for c in group:
+                                key = self.methods._code_key(c)
+                                if key not in got and key not in failed_codes:
+                                    job['empty_codes'].append(c)
                     except Exception as error:
-                        job['failures'].append({'code': code, 'error': f'{type(error).__name__}: {error}'})
+                        if single:
+                            job['failures'].append({'code': code, 'error': f'{type(error).__name__}: {error}'})
+                        else:
+                            job['failures'].extend({'code': c, 'error': f'{type(error).__name__}: {error}'} for c in group)
                         evidence = packet['raw'] if packet is not None else getattr(error, 'evidence', ())
                         if evidence:
                             try:

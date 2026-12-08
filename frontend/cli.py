@@ -85,8 +85,7 @@ def latest_session(status) -> str | None:
 def run_paper(config_path: Path) -> int:
     """Settle saved orders through the latest priced close and prepare the next plan."""
     seq = [0]
-    end = latest_session(_invoke("data.status", {}, seq))
-    report = _invoke("paper.advance", {"config": str(config_path), "end": end}, seq)
+    report = _invoke("paper.advance", {"config": str(config_path)}, seq)
     while (report.get("job") or {}).get("status") == "running":
         time.sleep(5)
         report = _invoke("paper.report", {}, seq)

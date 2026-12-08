@@ -1373,10 +1373,10 @@ class CommandPort:
         self._console_thread = None
         self._paper_job: dict = {"status": "idle", "config": None, "started_at": None,
                                  "finished_at": None, "error": None, "run_id": None}
-        self._paper_lock = threading.Lock()
-        self._paper_open_tried: dict[str, float] = {}
+        self._paper_lock = threading.RLock()
+        self._paper_thread = None
+        self._paper_command = None
         self._paper_quote_cache: tuple[float, tuple[str, ...], dict[str, dict]] = (0.0, (), {})
-        self._paper_check_at = 0.0
         self._quote_fetcher = None
         self._recorded = set()
         self._define_events()
@@ -1468,9 +1468,14 @@ class CommandPort:
         self._snapshot = self._read_console()
         self._console_thread = threading.Thread(target=self._refresh_console, daemon=True)
         self._console_thread.start()
+        self._paper_thread = threading.Thread(target=self._watch_paper, daemon=True)
+        self._paper_thread.start()
 
     def close(self):
         self._stop_console.set()
+        for worker in (self._paper_thread, self._paper_command):
+            if worker is not None:
+                worker.join()
         if self._console_thread is not None:
             self._console_thread.join(timeout=1)
 
@@ -1478,9 +1483,6 @@ class CommandPort:
         while not self._stop_console.wait(1):
             try:
                 self._snapshot = self._read_console()
-                if time.monotonic() - self._paper_check_at >= 30.0:
-                    self._paper_check_at = time.monotonic()
-                    self._maybe_execute_paper_open(paper.report(self._root))
             except Exception as error:
                 at = datetime.now().isoformat()
                 self._snapshot = {"at": time.time(), "modules": [{
@@ -1598,17 +1600,35 @@ class CommandPort:
         volume20 = {str(r["norm_code"]): float(r["volume20"]) for r in rows if r["volume20"] is not None}
         return amount20, volume20
 
-    def _paper_execute_open(self, config: Path, *, now: datetime | None = None) -> dict:
+    def _paper_rules(self, request):
         from core.calculation import FeePolicy, TaxPolicy, TradeRules
         from plugins.data import Settlement
 
+        parsed = parse_backtest_request(request)
+        sp = parsed.settlement_parameters
+        limits, execution = Settlement.resolve(
+            limits=sp.get("limits"),
+            execution=sp.get("execution"),
+            accounting=sp.get("accounting", "account"),
+        )
+        policy_ref = self._data.manifest(request["dataset_id"])["inputs"]["account_policy"]
+        policy = self._data.object(policy_ref)
+        policy_hash = self._data.evidence(policy_ref)
+        rules = TradeRules(
+            execution,
+            FeePolicy.from_mapping(policy["fees"], policy_hash),
+            TaxPolicy.from_mapping(policy["tax"], policy_hash),
+        )
+        return rules, limits
+
+    def _paper_execute_open(self, config: Path, *, now: datetime | None = None) -> dict:
         with self._paper_lock:
             book = paper.report(self._root)
             if not book["rows"]:
                 raise ValueError("paper ledger has not been opened")
             if book["config"] and book["config"] != config.name:
                 raise ValueError("paper account has a different frozen method")
-            plan = book.get("plan")
+            plan = paper.active_plan(book)
             if not plan:
                 if book.get("session"):
                     return book
@@ -1619,25 +1639,17 @@ class CommandPort:
             day = str(plan["next_session"])
             request.update(start=book["paper_start"] or day, end=day, accounting="account",
                            run_id=f"paper-open-{uuid4().hex[:8]}", benchmark_id="hs300")
-            parsed = parse_backtest_request(request)
-            sp = parsed.settlement_parameters
-            limits, execution = Settlement.resolve(
-                limits=sp.get("limits"),
-                execution=sp.get("execution"),
-                accounting=sp.get("accounting", "account"),
-            )
-            policy_ref = self._data.manifest(dataset)["inputs"]["account_policy"]
-            policy = self._data.object(policy_ref)
-            policy_hash = self._data.evidence(policy_ref)
-            rules = TradeRules(
-                execution,
-                FeePolicy.from_mapping(policy["fees"], policy_hash),
-                TaxPolicy.from_mapping(policy["tax"], policy_hash),
-            )
-            needed = sorted({str(o["symbol"]) for o in plan["orders"]}
-                            | set((book["today"] or {}).get("positions") or ()))
+            rules, limits = self._paper_rules(request)
+            needed = sorted({str(o["symbol"]) for o in (book.get("session") or {}).get("pending", plan["orders"])}
+                            | set((book.get("session") or book["today"] or {}).get("positions") or ()))
+            submission = plan.get("submission")
+            if submission:
+                amount20, volume20 = submission["amount20"], submission["volume20"]
+                if not submission["orders"]:
+                    needed = []
+            else:
+                amount20, volume20 = self._paper_liquidity(dataset, str(plan["as_of"]), needed) if needed else ({}, {})
             quotes = self._paper_quotes(needed, max_age=0.0) if needed else {}
-            amount20, volume20 = self._paper_liquidity(dataset, str(plan["as_of"]), needed) if needed else ({}, {})
             return paper.execute_open_quotes(
                 self._root,
                 rules=rules,
@@ -1650,63 +1662,122 @@ class CommandPort:
                 exclude_st=_market_excludes_st(request),
             )
 
-    def _maybe_execute_paper_open(self, book: dict) -> None:
+    def _watch_paper(self):
         from zoneinfo import ZoneInfo
-
-        if self._data is None or not book.get("rows") or not book.get("config"):
-            return
-        plan = book.get("plan")
-        if not plan or self._paper_job.get("status") == "running":
-            return
-        day = str(plan.get("next_session") or "")
-        if not day:
-            return
-        session = book.get("session")
-        if isinstance(session, dict) and session.get("at") == day:
-            return
         zone = ZoneInfo("Asia/Shanghai")
-        now = datetime.now(zone)
-        if now.date().isoformat() != day or now.strftime("%H:%M:%S") < "09:30:00":
-            return
-        config = (self._root / str(book["config"])).resolve()
-        if not config.is_file() or self._root not in config.parents:
-            return
-        now_m = time.monotonic()
-        if now_m - self._paper_open_tried.get(day, 0.0) < 60.0:
-            return
-        self._paper_open_tried[day] = now_m
-
-        def work():
+        while not self._stop_console.wait(1):
+            now = datetime.now(zone)
             try:
-                self._paper_execute_open(config)
-                self._paper_job.update(status="succeeded", error=None, finished_at=datetime.now().isoformat())
-            except BaseException as error:  # noqa: BLE001
-                self._paper_job.update(status="failed", error=f"{type(error).__name__}: {error}",
-                                       finished_at=datetime.now().isoformat())
-
-        threading.Thread(target=work, daemon=True).start()
+                if now.hour >= 15:
+                    with self._paper_lock:
+                        paper.expire_orders(self._root, now)
+                    self._stop_console.wait(55)
+                    continue
+                if not paper.continuous(now.strftime("%H:%M:%S")):
+                    continue
+                with self._paper_lock:
+                    book = paper.report(self._root)
+                    plan = paper.active_plan(book) or {}
+                    if plan.get("next_session") != now.date().isoformat():
+                        continue
+                    config = (self._root / book["config"]).resolve()
+                    if self._root not in config.parents:
+                        raise ValueError("paper config outside project")
+                    self._paper_execute_open(config)
+                    self._paper_job.update(status="succeeded", error=None)
+            except Exception as error:
+                self._paper_job.update(status="failed", error=str(error))
+                with self._paper_lock:
+                    paper.note_failure(self._root, now.date().isoformat(), str(error))
+                self._stop_console.wait(3)
 
     def _paper_state(self) -> dict:
         """The ledger plus real-time intraday MTM and replay progress."""
         report = paper.report(self._root)
-        self._maybe_execute_paper_open(report)
-        live = None
+        from zoneinfo import ZoneInfo
         session = report.get("session")
-        today_pos = (report.get("today") or {}).get("positions") or {}
-        if self._data is not None and report.get("rows"):
-            symbols = sorted(session["positions"]) if isinstance(session, dict) else sorted(today_pos)
-            if isinstance(session, dict) or (symbols and report.get("config")
-                                             and (self._root / str(report["config"])).is_file()):
+        last = report.get("today") or {}
+        report["live"] = None
+        trading_day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        if self._data is not None and (session or (last and last["at"] < trading_day)):
+            symbols = sorted((session or last).get("positions") or {})
+            if session or (symbols and report.get("config") and (self._root / report["config"]).is_file()):
                 try:
-                    quotes = self._paper_quotes(symbols, max_age=10.0) if symbols else {}
-                    live = paper.mark_live(report, quotes)
-                except Exception:  # noqa: BLE001 - quote outage must never break ledger reads
-                    live = paper.mark_live(report, {}) if isinstance(session, dict) else None
-        report["live"] = live
+                    report["live"] = paper.mark_live(report, self._paper_quotes(symbols))
+                except Exception:
+                    report["live"] = paper.mark_live(report, {}) if session else None
         report["job"] = dict(self._paper_job)
         return report
 
+    def _latest_dataset_session(self, dataset: str) -> str | None:
+        bars_ref = self._data.manifest(dataset)["inputs"]["bars"]
+        table_name = bars_ref[5:]
+        quoted = '"' + table_name.replace('"', '""') + '"'
+        rows = self._data.scan(SQLQuery(f"SELECT max(date) AS last_date FROM {quoted}")).table.to_pylist()
+        if not rows or rows[0]["last_date"] is None:
+            return None
+        return str(rows[0]["last_date"])[:10]
+
+    def _ensure_adjust_calendar(self, dataset: str, day: str) -> None:
+        """Advance the market-wide ex-rights calendar through ``day`` and refresh only ex-dividend symbols."""
+        from collect.exrights import build
+        from collect.methods import Methods
+        from market import adjust_calendar, save_adjust_calendar
+
+        coverage = adjust_calendar(self._data, dataset)
+        if not coverage:
+            return
+        value = self._data.calendar(dataset)
+        sessions = [str(item)[:10] for item in
+                    (value.get("sessions") or () if isinstance(value, Mapping) else value)
+                    if str(item)[:10] <= day]
+        if not sessions:
+            return
+        if coverage["known_through"] < day:
+            save_adjust_calendar(self._data, dataset, build(coverage["known_through"], day, sessions))
+            coverage = adjust_calendar(self._data, dataset)
+        # Refresh per-symbol adjustment factors ONLY for securities with an ex-rights event
+        # newer than their stored factor coverage (typically 0-10 stocks/day instead of 5,230).
+        events = [item for item in (coverage.get("events") or ())
+                  if item.get("code") and item.get("ex_date") and str(item["ex_date"])[:10] <= day]
+        if not events:
+            return
+        event_codes = sorted({normalize_security_id(str(item["code"])) for item in events})
+        with self._data.transaction(readonly=True):
+            cov_rows = self._data.scan(TableQuery(
+                "fact_coverage",
+                (Filter("kind", "eq", "adjust"), Filter("code", "in", event_codes)),
+                ("code", "end"),
+            )).table.to_pylist()
+        latest_end: dict[str, str] = {}
+        for row in cov_rows:
+            c, e = str(row["code"]), str(row["end"] or "")
+            if e and e > latest_end.get(c, ""):
+                latest_end[c] = e
+        stale = sorted({
+            normalize_security_id(str(item["code"]))
+            for item in events
+            if latest_end.get(normalize_security_id(str(item["code"])), "") < str(item["ex_date"])[:10]
+        })
+        if not stale:
+            return
+        sources = [s for s in (self._data.registry().get("sources") or ())
+                   if s.get("data_type") == "market_facts"
+                   and s.get("dataset_id") == dataset
+                   and (s.get("params") or {}).get("kind") == "adjust"]
+        if not sources:
+            return
+        source = sources[0]
+        methods = Methods(self._data)
+        for code in stale:
+            packet = methods.fetch(source, {"codes": [code], "start": day, "end": day})
+            methods.publish(source, packet)
+
     def _paper_work(self, config: Path, end: str | None) -> None:
+        with self._paper_lock:
+            self._advance_account(config, end)
+
+    def _advance_account(self, config: Path, end: str | None) -> None:
         """Execute opening fills live (>=09:30) or settle EOD close (>=15:00)."""
         from zoneinfo import ZoneInfo
         from plugins.data import Settlement
@@ -1718,21 +1789,23 @@ class CommandPort:
                 raise ValueError("paper account has a different frozen method")
             zone = ZoneInfo("Asia/Shanghai")
             now = datetime.now(zone)
-            plan = book.get("plan")
+            plan = paper.active_plan(book)
             if (book["rows"] and plan and plan.get("next_session") == now.date().isoformat()
-                    and now.strftime("%H:%M:%S") >= "09:30:00"
-                    and (not end or end < plan["next_session"] or now.strftime("%H:%M:%S") < "15:00:00")):
-                self._paper_execute_open(config, now=now)
+                    and paper.continuous(now.strftime("%H:%M:%S"))):
+                self._paper_execute_open(config)
                 self._paper_job.update(status="succeeded", error=None, finished_at=datetime.now().isoformat())
                 return
+            dataset = request["dataset_id"]
+            if not end:
+                end = self._latest_dataset_session(dataset)
             if not end:
                 raise ValueError("paper requires the latest priced session")
             closing = datetime.fromisoformat(end + "T15:00:00").replace(tzinfo=zone)
             if now < closing:
                 raise ValueError("paper session has not closed")
+            self._ensure_adjust_calendar(dataset, end)
             request.update(start=book["paper_start"] or end, end=end, accounting="account",
                            run_id=f"paper-{uuid4().hex[:12]}", benchmark_id="hs300")
-            dataset = request["dataset_id"]
             if not book["rows"]:
                 self._traded(dataset, end)
                 cash = float(request["initial_cash"])
@@ -1746,36 +1819,65 @@ class CommandPort:
                                else book["plan"])
                 if not active_plan or active_plan["next_session"] != end or active_plan["as_of"] != book["today"]["at"]:
                     raise ValueError("no saved instructions for this session")
-                previous = [row["executed_plan"] for row in book["rows"] if "executed_plan" in row]
-                symbols = sorted({o["symbol"] for item in [*previous, active_plan] for o in item["orders"]}
-                                 | set(book["today"]["positions"]))
-                if symbols:
-                    parsed = parse_backtest_request(request)
-                    market = {**parsed.market, "codes": symbols}
-                    params = dict(parsed.settlement_parameters)
-                    query = DataQuery(dataset, parsed.start.date(), parsed.end.date(), required_fields(()),
-                                      1, parsed.price_basis, market=market,
-                                      tax=params.get("execution", {}).get("tax", {}).get("model", "fifo"))
-                    data = self._data.query(query)
-                    Settlement.validate_dataset(data, parsed, **params)
-                    settlement = Settlement(parsed.initial_cash, data.policies["fees"],
-                                            data.policies["tax_policy"], **params, **Settlement.dataset_parameters(data))
-                    row = paper.settle(data, settlement, book["rows"], active_plan, end)
-                else:
-                    self._traded(dataset, end)
-                    if any(row["positions"] or row["cash"] != book["initial_cash"]
-                           or row["equity"] != book["initial_cash"] for row in book["rows"]):
-                        raise ValueError("cash account does not reconcile with the order history")
-                    row = {"at": end, "cash": book["initial_cash"], "equity": book["initial_cash"],
-                           "positions": {}, "trades": []}
-                paper.append_close(self._root, row, active_plan)
+                account = session or book["rows"][-1]
+                held = set(account["positions"])
+                marks = {}
+                if held:
+                    from market import adjust_calendar
+                    coverage = adjust_calendar(self._data, dataset)
+                    if any(str(event.get("ex_date", ""))[:10] == end and
+                           normalize_security_id(event["code"]) in book["today"]["positions"]
+                           for event in (coverage or {}).get("events", ()) if event.get("code")):
+                        raise ValueError("corporate action requires account reconciliation")
+                    ref = self._data.manifest(dataset)["inputs"]["bars"]
+                    aliases = sorted(held | {sym.split(".")[-1] for sym in held})
+                    rows = self._data.table(ref, filters=(Filter("date", "eq", end),
+                                            Filter("code", "in", tuple(aliases))),
+                                            columns=("code", "close")).to_pylist()
+                    for item in rows:
+                        if item["close"] is not None:
+                            sym = normalize_security_id(str(item["code"]))
+                            price = float(item["close"])
+                            if sym in marks and marks[sym] != price:
+                                raise ValueError(f"conflicting closing prices for {sym}")
+                            marks[sym] = price
+                paper.close_observed(self._root, book, end, marks)
             refreshed = paper.report(self._root)
             if not refreshed["plan"] and not refreshed.get("session"):
                 paper.save_plan(self._root, self._paper_plan(request, end))
+            self._compare_paper(request, refreshed["rows"])
             self._paper_job.update(status="succeeded", error=None, finished_at=datetime.now().isoformat())
         except BaseException as error:  # noqa: BLE001 - the job must report, not raise
             self._paper_job.update(status="failed", error=f"{type(error).__name__}: {error}",
                                    finished_at=datetime.now().isoformat())
+
+    def _compare_paper(self, request, rows):
+        from protocol import Bar
+        row = rows[-1]
+        plan = row.get("executed_plan") or {}
+        if "quantity" in row.get("backtest", {}) or not plan.get("submission") or row.get("source") != "sina_best_quote":
+            return
+        previous = rows[-2]
+        symbols = set(previous["positions"]) | {o["symbol"] for o in plan["orders"]}
+        aliases = sorted(symbols | {s.split(".")[-1] for s in symbols})
+        reference = self._data.manifest(request["dataset_id"])["inputs"]["bars"]
+        values = self._data.table(reference, filters=(Filter("date", "in", (previous["at"], row["at"])),
+            Filter("code", "in", tuple(aliases))), columns=("code","date","open","high","low","close","volume","amount")).to_pylist()
+        daily, closes = {}, {}
+        for v in values:
+            sym = normalize_security_id(str(v["code"]))
+            if str(v["date"])[:10] == previous["at"]:
+                closes[sym] = float(v["close"])
+            else:
+                daily[sym] = Bar(sym, date.fromisoformat(row["at"]), *(float(v[k]) for k in
+                                  ("open", "high", "low", "close", "volume", "amount")))
+        missing = symbols - (daily.keys() & closes.keys())
+        if missing:
+            raise ValueError("缺少同日或前收日线：" + "、".join(sorted(missing)))
+        if any(daily[s].close != price for s, price in row["closing_marks"].items()):
+            raise ValueError("收盘估值价格已修订")
+        rules, limits = self._paper_rules(request)
+        paper.compare_close(self._root, previous, row, rules, limits, daily, closes)
 
     def _paper_plan(self, request: dict, day: str) -> dict:
         """决策日收盘后算出下一交易日要下的单。
@@ -1799,23 +1901,18 @@ class CommandPort:
                 f"the catalog does not cover the decision session "
                 f"(need {bars + 1} sessions ending {day}, got {len(window)} ending "
                 f"{window[-1] if window else None})")
-        from market import adjust_calendar, save_adjust_calendar
-        from collect.exrights import build
-        coverage = adjust_calendar(self._data, dataset)
-        if coverage and coverage['known_through'] < day:
-            save_adjust_calendar(self._data, dataset, build(coverage['known_through'], day, sessions))
+        self._ensure_adjust_calendar(dataset, day)
         account = paper.accounts(self._root, window)
-        states, previous = [], {}
+        states = []
         for item in window:
             state = account[item]
             held = {str(key): int(value) for key, value in state["positions"].items()}
-            # 当天买入的票当天不能卖：可卖数量取前一交易日收盘的持仓。
+            # T+1：收盘时持有的全部股数在下一交易日（next_session）开盘均已可卖。
             states.append({"at": f"{item}T15:00:00+08:00",
                            "cash": f"{float(state['cash']):.2f}",
                            "equity": f"{float(state['equity']):.2f}",
                            "positions": held,
-                           "sellable": {key: min(shares, previous.get(key, 0)) for key, shares in held.items()}})
-            previous = held
+                           "sellable": dict(held)})
         market = dict(request.get("market") or {})
         market["codes"] = self._traded(dataset, day)
         produced = self._backtests.handle("predict.run", {
@@ -1947,16 +2044,17 @@ class CommandPort:
             # budget stops being able to decide whether a day gets recorded.
             if not isinstance(data, dict):
                 raise TypeError("operation data must be an object")
-            if self._paper_job.get("status") == "running":
-                raise ValueError("a paper replay is already running")
+            if self._paper_command is not None and self._paper_command.is_alive():
+                raise ValueError("a paper advance is already running")
             config = Path(_text(data, "config"))
             if not config.is_absolute() or self._root not in config.parents:
                 raise ValueError("paper config must be a file inside the project")
             self._paper_job = {"status": "running", "config": config.name,
                                "started_at": datetime.now().isoformat(),
                                "finished_at": None, "error": None, "run_id": None}
-            threading.Thread(target=self._paper_work,
-                             args=(config, data.get("end")), daemon=True).start()
+            self._paper_command = threading.Thread(target=self._paper_work,
+                             args=(config, data.get("end")), daemon=True)
+            self._paper_command.start()
             return PortResult("resource", "lianghua:paper",
                               "urn:lianghua:ui:output:paper.advance:v1", self._paper_state())
         if operation == "cli.predict":

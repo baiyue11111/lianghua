@@ -77,3 +77,50 @@ class SinaQuotesTests(TestCase):
         row = snap['sh.510300']
         self.assertEqual((row['open'], row['previous_close'], row['price']), (4.065, 4.023, 4.1))
         self.assertEqual((row['high'], row['low'], row['date'], row['time']), (4.084, 4.031, '2026-11-24', '15:34:59'))
+
+    def test_sina_daily_eod_snapshot_fast_path_handles_bars_suspensions_and_fallback(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from collect.methods import SinaDaily
+
+        day = '2026-12-07'
+        suspended = ','.join(['停牌股', '0.000', '5.000', '0.000', '0.000', '0.000', '0.000', '0.000',
+                              '0', '0.000', *['0'] * 20, day, '15:00:00', '00'])
+        traded = ','.join(['浦发银行', '10.00', '9.90', '10.20', '10.30', '9.95', '10.20', '10.21',
+                           '1200000', '12180000.50', *['0'] * 20, day, '15:35:00', '00'])
+        stale = ','.join(['旧报价', '10.00', '9.90', '10.20', '10.30', '9.95', '10.20', '10.21',
+                          '1000', '10200.00', *['0'] * 20, '2026-12-04', '15:00:00', '00'])
+        snap_calls, klc_calls = [], []
+
+        def snap_transport(url):
+            snap_calls.append(url)
+            return (f'var hq_str_sh600000="{traded}";\n'
+                    f'var hq_str_sz000001="{suspended}";\n'
+                    f'var hq_str_sz000002="{stale}";\n')
+
+        def klc_transport(url):
+            klc_calls.append(url)
+            return 'raw_klc'
+
+        handler = SinaDaily({}, transport=klc_transport, snapshot_transport=snap_transport)
+        after_close = datetime(2026, 12, 7, 15, 10, 0, tzinfo=ZoneInfo('Asia/Shanghai'))
+        decoded_fallback = [{'date': day, 'open': 8.0, 'high': 8.2, 'low': 7.9, 'close': 8.1,
+                             'volume': 5000.0, 'amount': 40500.0}]
+        with patch.object(SinaDaily, '_eod_snapshot_day', return_value=day), \
+             patch.object(SinaDaily, 'decode', return_value=decoded_fallback):
+            packet = handler.collect({'codes': ['sh.600000', 'sz.000001', 'sz.000002'],
+                                      'start': day, 'end': day})
+        # One batched quote request covered sh.600000 (bar) + sz.000001 (no_trade);
+        # only stale sz.000002 fell back to klc_kl.js.
+        self.assertEqual(len(snap_calls), 1)
+        self.assertEqual(len(klc_calls), 1)
+        self.assertIn('sz000002', klc_calls[0])
+        by_code = {row['code']: row for row in packet['records']}
+        self.assertEqual(set(by_code), {'sh.600000', 'sz.000002'})
+        self.assertAlmostEqual(by_code['sh.600000']['close'], 10.20)
+        self.assertEqual(packet['no_trade'], [{'code': 'sz.000001', 'start': day, 'end': day}])
+        # Pre-close / historical range must NOT trigger EOD snapshot.
+        before_close = datetime(2026, 12, 7, 14, 59, 0, tzinfo=ZoneInfo('Asia/Shanghai'))
+        self.assertIsNone(handler._eod_snapshot_day({'start': day, 'end': day}, set(SinaDaily.fields), now=before_close))
+        self.assertIsNone(handler._eod_snapshot_day({'start': '2026-12-04', 'end': day}, set(SinaDaily.fields), now=after_close))
+        self.assertEqual(handler._eod_snapshot_day({'start': day, 'end': day}, set(SinaDaily.fields), now=after_close), day)

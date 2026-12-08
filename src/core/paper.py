@@ -242,6 +242,101 @@ def append_close(root, row, plan):
     _write(root, document)
 
 
+def note_failure(root, day, error):
+    document = _read(root)
+    plan = active_plan(document or {})
+    if not plan or plan["next_session"] != day:
+        return
+    incidents = plan.setdefault("incidents", [])
+    if not incidents or incidents[-1]["error"] != error:
+        incidents.append({"at": datetime.now(timezone.utc).isoformat(), "error": error})
+        _write(root, document)
+
+
+def active_plan(book):
+    session = book.get("session") or {}
+    return book.get("plan") or (session.get("executed_plan") if session.get("pending") else None)
+
+
+def expire_orders(root, now):
+    document = _read(root)
+    plan = active_plan(document or {})
+    if not plan or not plan.get("submission") or now.isoformat()[:19] < plan["next_session"] + "T15:00:00":
+        return
+    session = document.get("session")
+    if not session:
+        session = start_session(document, plan, now)
+    session["cancelled"].extend({**o, "reason": "day_expired", "expired_at": now.isoformat()}
+                                for o in session.pop("pending", []))
+    _write(root, document)
+
+
+def start_session(document, plan, now):
+    previous = document["rows"][-1]
+    sub = plan["submission"]
+    session = {"cash": previous["cash"], "positions": dict(previous["positions"]),
+               "cost_basis": dict(previous.get("cost_basis") or {})}
+    session.update(at=plan["next_session"], executed_at=now.isoformat(), source="sina_best_quote",
+                   trades=[], cancelled=list(sub["cancelled"]), executed_plan=document.pop("plan"),
+                   pending=[{**order, "reason": "working", "order_id": f"{plan['next_session']}-{i}"} for i, order in enumerate(sub["orders"])],
+                   open_marks={}, levels={})
+    document["session"] = session
+    return session
+
+
+def continuous(clock):
+    return "09:30:00" <= clock < "11:30:00" or "13:00:00" <= clock < "14:57:00"
+
+
+def quote_time(quote, now):
+    if not quote or not quote.get("data_at"):
+        return None
+    stamp = datetime.fromisoformat(quote["data_at"])
+    if stamp.tzinfo is None or not 0 <= (now - stamp).total_seconds() <= 10:
+        return None
+    return stamp if continuous(stamp.astimezone(now.tzinfo).strftime("%H:%M:%S")) else None
+
+
+def touch(quote, side, now):
+    """Best executable price and displayed shares as of receipt."""
+    if not quote_time(quote, now) or quote.get("volume", 0) <= 0:
+        return None
+    price, size = quote.get("ask" if side == "buy" else "bid") or (0, 0)
+    if not isfinite(price) or price <= 0 or type(size) is not int or size <= 0:
+        return None
+    return price, size
+
+
+def _execute(previous, orders, rules, limits, signal_day, trade_day, bars, prev_closes,
+             open_marks, amount20, volume20, initial_cash, liquidity_as_of):
+    from decimal import Decimal
+    from core.calculation import AccountExecutionSession, AccountLedger, OpeningRiskSnapshot, PositionLot
+    from protocol import Order, Side
+
+    initial = Decimal(str(initial_cash))
+    account = AccountLedger(initial)
+    account._cash = Decimal(str(previous["cash"]))
+    account._lots = tuple(
+        PositionLot(f"carry:{sym}", sym, signal_day, trade_day, shares, Decimal(str(previous.get("cost_basis", {}).get(sym, open_marks[sym]))) * shares)
+        for sym, shares in sorted(previous["positions"].items())
+    )
+    session_exec = AccountExecutionSession(account, rules)
+    if previous.get("at") == str(trade_day):
+        for trade in previous.get("trades", []):
+            key = (trade_day, trade["symbol"])
+            session_exec._capacity_used[key] = session_exec._capacity_used.get(key, 0) + trade["shares"]
+    for index, order in enumerate(orders):
+        session_exec.submit(Order(
+            order.get("order_id", f"{trade_day}-{index}"), str(order["symbol"]), Side(str(order["side"])),
+            int(order["shares"]), signal_day, trade_day, "paper",
+        ))
+    dec_amount20 = {sym: Decimal(str(amount20[sym])) for sym in open_marks if sym in amount20}
+    dec_volume20 = {sym: Decimal(str(volume20[sym])) for sym in open_marks if sym in volume20}
+    risk = OpeningRiskSnapshot(liquidity_as_of, open_marks, dec_amount20, Decimal(0), Decimal(0), limits)
+    fills = session_exec.execute_open(trade_day, bars, prev_closes, risk=risk, volume20=dec_volume20)
+    return account, session_exec, fills
+
+
 def execute_open_quotes(
     root: Path,
     *,
@@ -254,20 +349,15 @@ def execute_open_quotes(
     now: datetime | None = None,
     exclude_st: bool = False,
 ) -> dict:
-    """Execute saved pre-market orders at/after 09:30 using live opening quotes.
-
-    Reuses the exact same AccountExecutionSession / TradeRules fill math as
-    end-of-day settlement so morning fills and EOD reconciliation stay consistent.
-    """
+    """Reserve day orders and match their remaining shares against later quotes."""
     from decimal import Decimal
     from zoneinfo import ZoneInfo
-    from core.calculation import AccountExecutionSession, AccountLedger, OpeningRiskSnapshot, PositionLot
-    from protocol import Bar, Order, Side, _json_value
+    from protocol import Bar, Side, _json_value
 
     document = _read(root)
     if not document or not document.get("rows"):
         raise ValueError("paper ledger has not been opened")
-    plan = document.get("plan")
+    plan = active_plan(document)
     if not plan:
         session = document.get("session")
         if isinstance(session, dict):
@@ -278,8 +368,6 @@ def execute_open_quotes(
         raise ValueError("plan date differs from the latest account")
     day = str(plan["next_session"])
     existing = document.get("session")
-    if isinstance(existing, dict) and existing.get("at") == day:
-        return _summary(document)
 
     zone = ZoneInfo("Asia/Shanghai")
     current_now = datetime.now(zone) if now is None else (now.astimezone(zone) if now.tzinfo else now.replace(tzinfo=zone))
@@ -297,106 +385,230 @@ def execute_open_quotes(
     prev_cash = Decimal(str(prev_row["cash"]))
     prev_positions = {str(k): int(v) for k, v in (prev_row.get("positions") or {}).items() if int(v) > 0}
     orders = list(plan.get("orders") or ())
-    needed = sorted({str(o["symbol"]) for o in orders} | set(prev_positions))
 
-    bars: dict[str, Bar] = {}
-    prev_closes: dict[str, float] = {}
-    open_marks: dict[str, Decimal] = {}
-    for symbol in needed:
-        q = quotes.get(symbol)
-        if not isinstance(q, dict) or q.get("date") != day or str(q.get("time") or "") < "09:25:00":
-            raise ValueError(f"missing opening quote for {symbol} on {day}")
-        prev_px = float(q["previous_close"])
-        open_px = float(q["open"])
-        price = float(q["price"])
-        vol = float(q["volume"])
-        amt = float(q["amount"])
-        if prev_px <= 0:
-            raise ValueError(f"invalid previous close for {symbol}")
-        prev_closes[symbol] = prev_px
-        if open_px > 0 and vol > 0:
-            high_px = max(float(q.get("high") or open_px), open_px, price)
-            low_raw = float(q.get("low") or open_px)
-            low_px = min(low_raw, open_px, price) if low_raw > 0 else min(open_px, price)
-            bars[symbol] = Bar(symbol, trade_day, open_px, high_px, low_px, price if price > 0 else open_px, vol, amt)
-            open_marks[symbol] = Decimal(str(open_px))
-        else:
-            # Suspended security: keep positive reference price so TradeRules rejects cleanly with suspended_or_zero_volume.
-            bars[symbol] = Bar(symbol, trade_day, prev_px, prev_px, prev_px, prev_px, 0.0, 0.0)
-            open_marks[symbol] = Decimal(str(prev_px))
+    if current_now.date() != trade_day or not continuous(current_now.strftime("%H:%M:%S")):
+        raise ValueError("outside continuous trading session")
+    # Never fill against the snapshot used to admit an order.
+    submission = plan.get("submission")
+    if submission is None and orders:
+        # At the opening bell the feed can still contain yesterday's close or
+        # the auction. Wait briefly for the first continuous-session snapshot.
+        if not all(quote_time(quotes.get(o["symbol"]), current_now) for o in orders):
+            if not plan.get("waiting_since"):
+                plan["waiting_since"] = current_now.isoformat()
+                _write(root, document)
+            if (current_now - datetime.fromisoformat(plan["waiting_since"])).total_seconds() < 15:
+                return _summary(document)
+        cash = prev_cash
+        available = dict(prev_positions)
+        accepted, cancelled = [], []
+        for order in orders:
+            sym, side, qty = order["symbol"], order["side"], int(order["shares"])
+            q = quotes.get(sym, {})
+            level = touch(q, side, current_now)
+            reason = None
+            reserve = Decimal(0)
+            if exclude_st and side == "buy" and is_st_name(q.get("name")):
+                reason = "st_risk_warning"
+            elif q.get("date") == day and q.get("volume") == 0:
+                reason = "suspended_or_zero_volume"
+            elif not level:
+                reason = "no_fresh_opposite_quote"
+            elif side == "buy":
+                gross = Decimal(str(level[0])) * qty
+                fees = rules.fees(gross, Side.BUY, trade_day, symbol=sym, shares=qty)
+                reserve = gross + fees.commission + fees.transfer_fee + fees.stamp_duty
+                if reserve > cash:
+                    reason = "insufficient_cash"
+                else:
+                    cash -= reserve
+            elif qty > available.get(sym, 0):
+                reason = "insufficient_sellable_shares"
+            else:
+                available[sym] -= qty
+            if reason:
+                cancelled.append({**order, "reason": reason})
+            else:
+                accepted.append({**order, "limit": level[0], "reserved_cash": str(reserve),
+                                 "quote_at": q["data_at"]})
+        reference = {sym: {k: quotes[sym][k] for k in ("date", "previous_close", "price")}
+                     for sym in prev_positions if sym in quotes and quotes[sym].get("date") == day}
+        plan["submission"] = {"at": current_now.isoformat(), "orders": accepted,
+                              "reference": reference, "amount20": amount20, "volume20": volume20,
+                              "reserved_cash": str(prev_cash - cash), "cancelled": cancelled}
+        _write(root, document)
+        return _summary(document)
 
-    trades: list[dict] = []
-    cancelled: list[dict] = []
-    cost_basis: dict[str, float] = {sym: prev_closes[sym] for sym in prev_positions}
-    executable_orders: list[dict] = []
-    for order in orders:
-        sym = str(order["symbol"])
-        side = str(order["side"])
-        if exclude_st and side == "buy" and is_st_name((quotes.get(sym) or {}).get("name")):
-            cancelled.append({
-                "symbol": sym, "side": side,
-                "shares": int(order["shares"]),
-                "reason": "st_risk_warning",
-            })
+    from copy import copy
+    from core.calculation import FeeBreakdown
+
+    submission = plan.setdefault("submission", {"orders": [], "cancelled": [], "at": current_now.isoformat()})
+    arrived = datetime.fromisoformat(submission["at"])
+    if current_now <= arrived and orders:
+        return _summary(document)
+    if not existing and (current_now - arrived).total_seconds() < 15 and submission["orders"] and not any(
+        (stamp := quote_time(quotes.get(o["symbol"]), current_now)) and stamp > arrived
+        for o in submission["orders"]
+    ):
+        return _summary(document)
+    session = existing or start_session(document, plan, current_now)
+    observed = submission.setdefault("observations", {})
+    marks = {sym: Decimal(str(px)) for sym, px in session["open_marks"].items()}
+    closes = {}
+    for sym in session["positions"]:
+        q = quotes.get(sym) or submission["reference"].get(sym, {})
+        if q.get("date") == day and q.get("previous_close"):
+            closes[sym] = q["previous_close"]
+            marks[sym] = Decimal(str(q.get("price") or closes[sym]))
+    updated = not existing
+    levels = session["levels"]
+    previous_reasons = {o["order_id"]: o.get("reason") for o in session["pending"]}
+    for order in list(session["pending"]):
+        sym, side = order["symbol"], order["side"]
+        q = quotes.get(sym)
+        stamp = quote_time(q, current_now)
+        if not stamp:
+            if order.get("reason") != "no_fresh_opposite_quote":
+                order["reason"] = "no_fresh_opposite_quote"
+                updated = True
             continue
-        executable_orders.append(order)
-    if executable_orders:
-        initial = Decimal(str(document.get("initial_cash") or prev_row["equity"]))
-        account = AccountLedger(initial)
-        account._cash = prev_cash
-        account._lots = tuple(
-            PositionLot(f"carry:{sym}", sym, signal_day, trade_day, shares, Decimal(str(prev_closes[sym])) * shares)
-            for sym, shares in sorted(prev_positions.items())
-        )
-        session_exec = AccountExecutionSession(account, rules)
-        for index, order in enumerate(executable_orders):
-            session_exec.submit(Order(
-                f"{day}-{index}", str(order["symbol"]), Side(str(order["side"])),
-                int(order["shares"]), signal_day, trade_day, "paper",
-            ))
-        dec_amount20 = {sym: Decimal(str(amount20[sym])) for sym in needed if sym in amount20}
-        dec_volume20 = {sym: Decimal(str(volume20[sym])) for sym in needed if sym in volume20}
-        risk = OpeningRiskSnapshot(liquidity_as_of, open_marks, dec_amount20, Decimal(0), Decimal(0), limits)
-        fills = session_exec.execute_open(trade_day, bars, prev_closes, risk=risk, volume20=dec_volume20)
-        reasons = {f.order_id: f.reason for f in fills if f.reason}
-        for pending in session_exec.pending:
-            cancelled.append({
-                "symbol": pending.symbol, "side": pending.side.value,
-                "shares": pending.requested_shares,
-                "reason": reasons.get(pending.order_id) or "session_ended",
-            })
-            session_exec.cancel(pending.order_id, trade_day, "session_ended")
-        post_cash = float(account.cash)
-        post_positions: dict[str, int] = {}
-        lot_cost_sum: dict[str, Decimal] = {}
-        for lot in account.lots:
-            if lot.shares > 0:
-                post_positions[lot.symbol] = post_positions.get(lot.symbol, 0) + int(lot.shares)
-                lot_cost_sum[lot.symbol] = lot_cost_sum.get(lot.symbol, Decimal(0)) + lot.cost
-        cost_basis = {
-            sym: float(lot_cost_sum[sym] / shares)
-            for sym, shares in post_positions.items() if shares > 0
-        }
-        trades = [_json_value(f) for f in fills if f.status == "filled"]
-    else:
-        post_cash = float(prev_cash)
-        post_positions = dict(prev_positions)
-
-    executed_plan = document.pop("plan")
-    document["session"] = {
-        "at": day,
-        "executed_at": current_now.isoformat(),
-        "source": "sina_quotes",
-        "cash": post_cash,
-        "positions": post_positions,
-        "cost_basis": cost_basis,
-        "trades": trades,
-        "cancelled": cancelled,
-        "executed_plan": executed_plan,
-        "open_marks": {sym: float(open_marks[sym]) for sym in needed},
-    }
+        if stamp <= datetime.fromisoformat(order.get("checked_at", submission["at"])):
+            continue
+        updated = True
+        order["checked_at"] = stamp.isoformat()
+        observed.setdefault(sym, {"quote": {**q, "bid": list(q.get("bid") or ()), "ask": list(q.get("ask") or ())}, "received_at": current_now.isoformat()})
+        level = touch(q, side, current_now)
+        key = side + ":" + sym
+        if not level:
+            levels.pop(key, None)
+            order["reason"] = "no_fresh_opposite_quote"
+            continue
+        px, size = level
+        last = levels.get(key, {})
+        available = size
+        if last.get("price") == px:
+            available = min(size, last["available"] + max(0, size - last["size"]))
+        depth = levels[key] = {"price": px, "size": size, "available": available}
+        if (side == "buy" and px > order["limit"]) or (side == "sell" and px < order["limit"]):
+            order["reason"] = "limit_not_marketable"
+            continue
+        qty = min(order["shares"], available)
+        minimum, step = (rules.check_config["params"][k] for k in ("min_qty", "step"))
+        if qty != order["shares"] and (side == "buy" or qty != session["positions"].get(sym)):
+            qty = minimum + (qty - minimum) // step * step if qty >= minimum else 0
+        if not qty:
+            order["reason"] = "insufficient_book_depth"
+            continue
+        closes[sym] = q["previous_close"]
+        marks[sym] = Decimal(str(px))
+        if set(session["positions"]) - marks.keys():
+            raise ValueError("missing live reference for held securities")
+        live_rules = copy(rules)
+        live_rules.price_config = {"model": "tick", "params": {"ticks": 0, "tick": rules.check_config["params"]["tick"]}}
+        prior = [t for t in session["trades"] if t["order_id"] == order["order_id"]]
+        def incremental_fees(gross, side, day, *, symbol, shares):
+            total = rules.fees(gross + sum(Decimal(str(t["gross_amount"])) for t in prior),
+                               side, day, symbol=symbol, shares=shares + sum(t["shares"] for t in prior))
+            return FeeBreakdown(*(getattr(total, k) - sum(Decimal(str(t[k])) for t in prior)
+                                  for k in ("commission", "stamp_duty", "transfer_fee")))
+        live_rules.fees = incremental_fees
+        bar = Bar.open_bar(sym, trade_day, px, size, px * size)
+        account, _, fills = _execute(session, [{**order, "shares": qty}], live_rules, limits,
+            signal_day, trade_day, {sym: bar}, closes, marks, amount20, volume20, document["initial_cash"], liquidity_as_of)
+        fill = fills[0]
+        if fill.status != "filled":
+            order["reason"] = fill.reason
+            continue
+        depth["available"] -= fill.shares
+        session["cash"] = float(account.cash)
+        lots = [lot for lot in account.lots if lot.symbol == sym and lot.shares]
+        position = sum(lot.shares for lot in lots)
+        if position:
+            session["positions"][sym] = position
+            session["cost_basis"][sym] = float(sum(lot.cost for lot in lots) / position)
+        else:
+            session["positions"].pop(sym, None)
+            session["cost_basis"].pop(sym, None)
+        trade = {**_json_value(fill), "submitted_at": submission["at"], "quote_at": q["data_at"],
+                 "received_at": current_now.isoformat(), "book": list(level)}
+        session["trades"].append(trade)
+        order["shares"] -= fill.shares
+        if order["shares"]:
+            order["reason"] = "partially_filled"
+            if side == "buy":
+                prior.append(trade)
+                gross = Decimal(str(order["limit"])) * order["shares"]
+                fee = incremental_fees(gross, Side.BUY, trade_day, symbol=sym, shares=order["shares"])
+                order["reserved_cash"] = str(gross + fee.commission + fee.transfer_fee + fee.stamp_duty)
+        else:
+            session["pending"].remove(order)
+    for order in session["pending"]:
+        if order.get("reason") != previous_reasons[order["order_id"]]:
+            plan.setdefault("events", []).append({"at": current_now.isoformat(), "symbol": order["symbol"],
+                "order_id": order["order_id"], "reason": order["reason"], "shares": order["shares"]})
+    if not updated:
+        return _summary(document)
+    session["open_marks"].update({sym: float(mark) for sym, mark in marks.items() if sym not in session["open_marks"]})
     _write(root, document)
     return _summary(document)
+
+
+def compare_close(root, previous, row, rules, limits, daily, previous_closes):
+    """Replay the same intents with the configured backtest fill and fee models."""
+    from decimal import Decimal
+    document = _read(root)
+    plan = row["executed_plan"]
+    inputs = plan["submission"]
+    day = date.fromisoformat(row["at"])
+    marks = {sym: Decimal(str(bar.open)) for sym, bar in daily.items()}
+    account, _, fills = _execute(previous, plan["orders"], rules, limits, date.fromisoformat(plan["as_of"]),
+        day, daily, previous_closes, marks, inputs["amount20"], inputs["volume20"], document["initial_cash"], date.fromisoformat(plan["as_of"]))
+    equity = account.cash + sum(Decimal(str(daily[lot.symbol].close)) * lot.shares for lot in account.lots)
+    delta = Decimal(str(row["equity"])) - equity
+    result = {"equity": float(equity), "pnl": float(equity - Decimal(str(previous["equity"]))),
+              "fills": sum(f.status == "filled" for f in fills), "delta": float(delta),
+              "delta_bps": float(delta * 10000 / Decimal(str(previous["equity"])))}
+    from protocol import _json_value
+    price = quantity = fees = Decimal(0)
+    for group, weight in ((row["trades"], 1), ([_json_value(f) for f in fills if f.status == "filled"], -1)):
+        for trade in group:
+            bar = daily[trade["symbol"]]
+            shares = trade["shares"] * weight * (1 if trade["side"] == "buy" else -1)
+            opening = Decimal(str(bar.open))
+            quantity += shares * (Decimal(str(bar.close)) - opening)
+            price += shares * (opening - Decimal(str(trade["price"])))
+            fees -= weight * sum(Decimal(str(trade.get(k, 0))) for k in ("commission", "stamp_duty", "transfer_fee"))
+    if abs(quantity + price + fees - delta) > Decimal("0.01"):
+        raise ValueError("execution attribution differs from account reconciliation")
+    result.update(quantity=float(quantity), price=float(price), fees=float(fees))
+    document = _read(root)
+    if document["rows"][-1] != row:
+        raise ValueError("account changed during reconciliation")
+    document["rows"][-1]["backtest"] = result
+    _write(root, document)
+    return result
+
+
+def close_observed(root, book, day, marks):
+    """Value the recorded account. Missing an execution window expires its orders."""
+    session = book.get("session")
+    account = session or book["rows"][-1]
+    plan = session["executed_plan"] if session else book["plan"]
+    if not plan or plan["next_session"] != day:
+        raise ValueError("no instructions for the closing session")
+    positions = account["positions"]
+    if any(sym not in marks or not isfinite(marks[sym]) or marks[sym] <= 0 for sym in positions):
+        raise ValueError("missing verified closing price for held security")
+    pending = plan.get("submission", {})
+    cancelled = ([*session.get("cancelled", []), *({**o, "reason": "day_expired"} for o in session.get("pending", []))] if session else
+                 [*pending.get("cancelled", []), *({**order, "reason": "day_expired" if pending else "execution_window_missed"}
+                  for order in pending.get("orders", plan["orders"]))])
+    row = {"at": day, "cash": account["cash"], "positions": positions,
+           "equity": account["cash"] + sum(qty * marks[sym] for sym, qty in positions.items()),
+           "trades": session["trades"] if session else [], "cancelled": cancelled,
+           "cost_basis": account.get("cost_basis", {}), "closing_marks": marks,
+           "source": session["source"] if session else "no_execution"}
+    append_close(root, row, plan)
 
 
 def mark_live(report: dict, quotes: dict[str, dict], *, now: datetime | None = None) -> dict | None:
@@ -435,7 +647,7 @@ def mark_live(report: dict, quotes: dict[str, dict], *, now: datetime | None = N
     quote_times: list[str] = []
     for sym, shares in sorted(positions.items()):
         q = quotes.get(sym)
-        if isinstance(q, dict) and float(q.get("price") or 0) > 0:
+        if isinstance(q, dict) and q.get("date") == day and float(q.get("price") or 0) > 0:
             price = float(q["price"])
             open_px = float(q.get("open") or open_marks.get(sym) or price)
             prev_px = float(q.get("previous_close") or price)
@@ -444,11 +656,7 @@ def mark_live(report: dict, quotes: dict[str, dict], *, now: datetime | None = N
             if data_at:
                 quote_times.append(data_at)
         else:
-            price = float(open_marks.get(sym) or cost_basis.get(sym) or 0)
-            open_px = price
-            prev_px = price
-            name = ""
-            data_at = ""
+            return None
         cost = float(cost_basis.get(sym) or open_px or price)
         mv = shares * price
         market_value += mv

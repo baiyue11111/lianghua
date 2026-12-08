@@ -155,8 +155,13 @@ const CRITERIA: Criterion[] = [
       if (value.state === 'unavailable') return '数据未入库，尚未扫描';
       if (value.state === 'signal') {
         const day = value.items[0]?.date ?? value.as_of;
+        if (!day) return '缺少信号日期';
         const same = value.items.filter(row => row.date === day);
-        return `${day} · ${same[0]?.active_count ?? same.length} 只 · ${yi(same.reduce((sum, row) => sum + (row.amount ?? 0), 0))}`;
+        const head = `${day} · ${same[0]?.active_count ?? same.length} 只 · ${yi(same.reduce((sum, row) => sum + (row.amount ?? 0), 0))}`;
+        // A stale signal day is not a stale scan: say where the scan actually
+        // reached, otherwise the card reads as "not updated today".
+        const scanned = value.watermark;
+        return scanned && scanned > day ? `${head} · 已扫至 ${scanned.slice(5)} 无信号` : head;
       }
       return `已扫描至 ${value.watermark ?? '—'} · 无同步放量`;
     },
@@ -618,7 +623,10 @@ export function RadarDetail({id}: {id?: string}) {
         </div>)}
     </Card>}
 
-    <Card title="逐日结论" hint="点任意一天进入该日详情" flush>
+    {/* Stacked list/detail shows one pane at a time: a chosen day is the
+        detail pane, so the list would only repeat what the reader just left.
+        It stays as the fallback when the date in the URL isn't in the window. */}
+    {!chosen && <Card title="逐日结论" hint="点任意一天进入该日详情" flush>
       {!result.value ? <Empty busy={pending}>{result.error ? '结论读取失败' : '等待读取每日结论'}</Empty>
         : <DataTable<DayVerdict>
             columns={[
@@ -632,7 +640,7 @@ export function RadarDetail({id}: {id?: string}) {
             rows={days}
             empty="近期没有可判定的交易日"
             onRow={row => go({name: 'radarTarget', target: row.date})} />}
-    </Card>
+    </Card>}
   </section>;
 }
 

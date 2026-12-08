@@ -265,6 +265,19 @@ class LatestRequestTests(unittest.TestCase):
         self.assertEqual(self.fetched, [])
         self.assertEqual(job['records'], 0)
 
+    def test_batch_fetch_handler_groups_same_day_securities_into_one_request(self):
+        self.collect.methods._code_key = lambda code: code
+        job = self.collect._run(
+            {'id': 'daily', 'method': 'sina_daily'},
+            {'codes': ['sh.600000', 'sz.000001', 'sz.000002']},
+            missing={'sh.600000': ['2026-12-07'], 'sz.000001': ['2026-12-07'], 'sz.000002': ['2026-12-04', '2026-12-07']},
+        )
+        self.assertEqual(self.fetched, [
+            (['sh.600000', 'sz.000001'], '2026-12-07', '2026-12-07'),
+            (['sz.000002'], '2026-12-04', '2026-12-07'),
+        ])
+        self.assertEqual(job['outcome'], 'succeeded')
+
 
 if __name__ == '__main__':
     unittest.main()
