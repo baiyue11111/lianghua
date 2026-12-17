@@ -65,7 +65,7 @@ export default function Workspace() {
 
       <main className={`content${route.name === 'data' ? ' console-page' : route.name === 'paper' ? ' paper-page' : ''}`} data-od-id="workspace">
         {route.name === 'paper' && <Paper />}
-        {route.name === 'market' && <Market />}
+        {route.name === 'market' && <Market initialCode={route.code} />}
         {route.name === 'strategies' && <Strategies list={route.list} />}
         {route.name === 'strategy' && <StrategyDetail strategyKey={route.key} />}
         {route.name === 'newRun' && <RunView module={route.module} />}

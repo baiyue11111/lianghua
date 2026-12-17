@@ -41,7 +41,6 @@ export default function StrategyDetail({strategyKey}: {strategyKey: string}) {
   const module = group.spec?.module ?? group.runs[0]?.module ?? '';
   const names = attemptNames(group.runs);
   const mix = statusMix(group.runs);
-  const unverified = group.runs.filter(run => run.qualification === 'unverified').length;
   const latest = group.runs[0];
   const pages = Math.max(1, Math.ceil(group.runs.length / LIST_PAGE));
   const page = Math.min(Math.floor(offset / LIST_PAGE) + 1, pages);
@@ -63,7 +62,7 @@ export default function StrategyDetail({strategyKey}: {strategyKey: string}) {
       <Card><Metric label="配置尝试" value={group.runs.length} foot="存档回测" /></Card>
       <Card><Metric label="收益中位数" value={percent(group.metrics.total_return?.median)} foot="仅本策略内比较" /></Card>
       <Card><Metric label="回撤中位数" value={percent(group.metrics.max_drawdown?.median)} foot="仅本策略内比较" /></Card>
-      <Card><Metric label="未验收存档" value={unverified} foot={unverified ? '数据限制待人工确认' : '全部已确认'} /></Card>
+      <Card><Metric label="夏普中位数" value={number(group.metrics.sharpe?.median, 2)} foot="点进任一尝试查看 5 道门禁" /></Card>
     </div>
 
     <div className="grid" style={{gridTemplateColumns: 'minmax(0, 1.9fr) minmax(0, 1fr)', alignItems: 'start'}}>
@@ -76,9 +75,7 @@ export default function StrategyDetail({strategyKey}: {strategyKey: string}) {
             {label: '累计收益', align: 'right', render: run => <span className="num">{percent(run.metrics.total_return)}</span>},
             {label: '最大回撤', align: 'right', render: run => <span className="num">{percent(run.metrics.max_drawdown)}</span>},
             {label: '夏普', align: 'right', render: run => <span className="num">{number(run.metrics.sharpe, 3)}</span>},
-            {label: '状态', render: run => <Tag tone={/fail/i.test(run.status) ? 'red' : undefined}>{statusText(run.status)}</Tag>},
-            {label: '数据限制', render: run => run.qualification === 'unverified'
-              ? <Tag tone="amber">未验收</Tag> : <span className="faint">—</span>},
+            {label: '状态', render: run => <Tag tone={/fail/i.test(run.status) ? 'red' : 'green'}>{statusText(run.status)}</Tag>},
           ]}
           rows={rows}
           onRow={run => go({name: 'run', id: run.id})}
@@ -114,7 +111,6 @@ export default function StrategyDetail({strategyKey}: {strategyKey: string}) {
             {name: '完成', value: mix.done},
             {name: '运行中', value: mix.running},
             {name: '失败', value: mix.failed},
-            {name: '未验收', value: unverified},
           ]} />
         </Card>
       </div>

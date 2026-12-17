@@ -22,36 +22,28 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import statistics
+import sys
 from pathlib import Path
 
-EULER = 0.5772156649015329
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from core.validation import expected_max_sharpe as _expected_max, probabilistic_sharpe as _psr
+
 DEFAULT_ROOT = Path('data/research/experiments')
-
-
-def _phi_inverse(p: float) -> float:
-    return statistics.NormalDist().inv_cdf(p)
-
-
-def _phi(p: float) -> float:
-    return statistics.NormalDist().cdf(p)
 
 
 def expected_max_sharpe(mean: float, sigma: float, trials: int) -> float:
     """Sharpe the best of `trials` skill-less attempts is expected to show."""
     if trials < 2 or sigma <= 0:
         return mean
-    z = ((1 - EULER) * _phi_inverse(1 - 1 / trials)
-         + EULER * _phi_inverse(1 - 1 / (trials * math.e)))
-    return mean + sigma * z
+    return mean + _expected_max(sigma * sigma, trials)
 
 
 def probabilistic_sharpe(sharpe: float, benchmark: float, observations: int) -> float:
     """P(true Sharpe > benchmark), normal-returns form, no skew/kurtosis data."""
     if observations < 3:
         return 0.0
-    return _phi((sharpe - benchmark) * math.sqrt(observations - 1))
+    return _psr(sharpe, benchmark, observations, 0.0, 3.0)
 
 
 def collect(root: Path) -> list[dict]:

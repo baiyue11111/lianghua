@@ -117,6 +117,45 @@ class SettlementFlowTests(unittest.TestCase):
             records.append(record)
         return book, tuple(records)
 
+    def test_research_first_target_during_suspension_uses_last_observed_close(self):
+        book, (first, halted, resumed) = self._research_pending_case()
+        first = replace(first, closing_marks={'000001': D('8'), '000002': D('10')})
+        frame, _ = book.apply(first, halted.trade_date)
+        book.plan(TargetSet('test', frame.at, {'000001': .2}), 'test')
+        halted = replace(halted, bars={}, opening_marks={}, closing_marks={}, opening_amount20={})
+        book.apply(halted, resumed.trade_date)
+        self.assertEqual(book.result().orders[-1].requested_shares, 2500)
+        self.assertEqual(book.result().fills[-1].reason, 'no_tradable_bar')
+        book.plan(None, 'test')
+        book.apply(resumed, self.case.calendar[3])
+        self.assertEqual(book.result().fills[-1].status, 'filled')
+
+    def test_research_validates_unheld_factors_without_converting_unheld_prices(self):
+        import numpy as np
+        from market.columns import Column
+
+        book, (first, second, third) = self._research_pending_case()
+        names = tuple(first.opening_marks)
+        index = {s: i for i, s in enumerate(names)}
+        mask = np.ones(len(names), dtype=bool)
+        def unused(_):
+            self.fail('converted an unheld price')
+        prices = Column(names, index, mask, np.ones(len(names)), unused)
+        def record(day, values):
+            factors = Column(names, index, mask, np.array(values), str)
+            frame = replace(day.frame, context={'back_factors': factors})
+            return replace(day, frame=frame, opening_marks=prices, closing_marks=prices)
+        book.apply(record(first, [1., 1.]), second.trade_date)
+        book.plan(None, 'test')
+        with self.assertRaisesRegex(ValueError, 'finite and positive'):
+            book.apply(record(second, [1., 0.]), third.trade_date)
+
+    def test_unheld_mark_without_adjustment_evidence_is_rejected(self):
+        book, (first, second, _) = self._research_pending_case()
+        frame = replace(first.frame, context={'back_factors': {'000001': '1'}})
+        with self.assertRaisesRegex(KeyError, '000002'):
+            book.apply(replace(first, frame=frame), second.trade_date)
+
     def test_research_risk_snapshot_includes_completed_nonpending_holding(self):
         book, records = self._research_pending_case(
             limits=AllocationLimits(stock_weight=D('.21')))

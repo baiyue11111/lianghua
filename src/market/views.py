@@ -2,6 +2,7 @@
 from collections.abc import Mapping
 from datetime import date, datetime
 import re
+import time
 
 from protocol import DataError, EXECUTION_FIELDS, SQLQuery, normalize_security_id
 
@@ -10,6 +11,7 @@ class Views:
     def __init__(self, data, sources):
         self.data = data
         self.sources = sources
+        self._console_cache = None
 
     def handle(self, operation, value):
         if operation == "data.status":
@@ -350,6 +352,7 @@ class Views:
                 "requirements_before_ranking": list(facts["errors"])}
 
     def doctor_report(self):
+        self._console_cache = None
         facts = self.source_facts()
         registry = self.data.registry()
         rows = registry.get("sources", []) if isinstance(registry, Mapping) else []
@@ -361,6 +364,16 @@ class Views:
             return dict(matches[0]) if len(matches) == 1 else None
         items = []
         for index, issue in enumerate(facts["errors"], 1):
+            if issue.startswith("交易状态"):
+                items.append({
+                    "id": f"fact:{index}", "级别": "error", "问题": issue,
+                    "可修复": True,
+                    "fix": {"kind": "normalize_suspended", "data_type": "daily"},
+                    "动作": "按停牌规则标准化",
+                    "范围": "daily",
+                    "说明": "对零成交且 OHLC 与前一日一致的停牌行补齐 tradestatus=0",
+                })
+                continue
             data_type = None
             if issue.startswith("日线") or issue.startswith("成交额"):
                 data_type = "daily"
@@ -382,6 +395,50 @@ class Views:
                           "说明": "由登记源执行同一 Collect 流程" if fix
                           else "当前没有可安全选择的登记源，不能猜测修复"})
         return {"items": items}
+
+    def console(self):
+        """Lightweight cached data-integrity summary for system.console (60s TTL)."""
+        now = time.monotonic()
+        if self._console_cache is not None and now - self._console_cache[0] < 60.0:
+            return self._console_cache[1]
+        unknown = 0
+        invalid = 0
+        tables = [t for t in self._tables('daily', observed=True)
+                  if {'open', 'high', 'low', 'close', 'tradestatus'} <= self._columns(self._source((t,)))]
+        if tables:
+            source = self._source(tables)
+            columns = self._columns(source)
+            status, volume, amount = (self._column(name, columns) for name in ('tradestatus', 'volume', 'amount'))
+            prices = ('open', 'high', 'low', 'close')
+            inv_expr = (' OR '.join(f'{self._name(n)} IS NULL OR {self._name(n)} <= 0' for n in prices)
+                        + ' OR high < low') if set(prices) <= columns else 'false'
+            row = self._rows(
+                f"SELECT count(*) FILTER (WHERE {status} IS NULL AND coalesce({volume},0)=0 AND coalesce({amount},0)=0) AS unknown, "
+                f"count(*) FILTER (WHERE {inv_expr}) AS invalid FROM {source}"
+            )[0]
+            unknown = int(row.get('unknown') or 0)
+            invalid = int(row.get('invalid') or 0)
+        issues = unknown + invalid
+        if issues > 0:
+            level = 'error'
+            summary = f'发现 {issues} 行日线异常（停牌状态缺失 {unknown} 行），可在数据中心修复'
+        else:
+            level = 'ok'
+            summary = '全库日线完整，无交易状态或价格异常'
+        card = [{
+            'key': 'data',
+            'label': '数据质量 · 完整性',
+            'level': level,
+            'summary': summary,
+            'facts': [
+                {'label': '停牌状态缺失', 'value': unknown},
+                {'label': '异常价格行', 'value': invalid},
+            ],
+            'events': [],
+            'detail': 'data.check',
+        }]
+        self._console_cache = (now, card)
+        return card
 
     def query(self, value):
         from protocol import DataQuery

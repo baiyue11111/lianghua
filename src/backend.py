@@ -104,11 +104,15 @@ _OPERATIONS: tuple[OperationSpec, ...] = (
     OperationSpec("service.info", "read", "service-info", "service-info", "resource", "commands"),
     OperationSpec("paper.report", "read", "paper-report", "paper-report", "resource", "commands"),
     OperationSpec("paper.advance", "write", "paper-advance", "paper-advance", "operation", "commands"),
+    OperationSpec("paper.selection", "read", "paper-selection", "paper-selection", "resource", "commands"),
+    OperationSpec("paper.select", "write", "paper-selection", "paper-selection", "resource", "commands"),
+    OperationSpec("paper.reconcile", "write", "paper-reconcile", "paper-reconcile", "resource", "commands"),
     OperationSpec("collection.describe", "read", "collection-describe", "collection-describe", "document", "sources"),
     OperationSpec("collection.inspect", "read", "collection-inspect", "collection-inspect", "document", "sources"),
     OperationSpec("collection.run", "write", "collection-run", "collection-run", "operation", "sources"),
     OperationSpec("research.runs", "read", "runs", "runs", "collection", "research"),
     OperationSpec("research.run", "read", "run", "run", "resource", "research"),
+    OperationSpec("research.validation", "read", "validation", "validation", "resource", "research"),
     OperationSpec("research.benchmarks", "read", "benchmarks", "benchmarks", "collection", "research"),
     OperationSpec("research.benchmark", "read", "benchmark", "benchmark", "resource", "research"),
     OperationSpec("data.research_inputs", "read", "research-inputs", "research-inputs", "document", "data"),
@@ -126,6 +130,7 @@ _OPERATIONS: tuple[OperationSpec, ...] = (
     OperationSpec("radar.intraday", "read", "radar-intraday", "radar-intraday", "collection", "radar"),
     OperationSpec("radar.daily", "read", "radar-daily", "radar-daily", "collection", "radar"),
     OperationSpec("radar.vix", "read", "radar-vix", "radar-vix", "collection", "radar"),
+    OperationSpec("radar.board", "read", "radar-board", "radar-board", "collection", "radar"),
     OperationSpec("collection.start", "write", "start-fetch", "fetch-job", "operation", "sources"),
     OperationSpec("collection.current", "read", "fetch-job", "fetch-job", "resource", "sources"),
     OperationSpec("collection.stop", "write", "stop-fetch", "stop-fetch", "operation", "sources"),
@@ -148,8 +153,9 @@ _TITLES: dict[str, str] = {
     "strategies": "策略目录", "preflight": "回测预检", "backtest-result": "回测结果",
     "backtest-job": "回测任务",
     "cli-backtest": "配置文件回测", "cli-predict": "下一交易日预测", "service-info": "服务信息",
-    "paper-report": "模拟实盘",
+    "paper-report": "模拟实盘", "paper-selection": "实盘策略选择", "paper-reconcile": "自动闭环巡检",
     "collection-describe": "来源说明", "collection-inspect": "来源抽查", "collection-run": "采集命令",
+    "validation": "过拟合检验",
     "runs": "回测存档", "run": "回测详情", "benchmarks": "基准指数目录", "benchmark": "基准序列",
     "research-inputs": "研究数据集", "sources": "数据源", "data-status": "数据状态",
     "data-search": "证券检索", "kline": "行情序列", "doctor": "完整性检查",
@@ -594,6 +600,7 @@ class Research:
 
     def __init__(self, data):
         self.data = data
+        self._legacy_cache = None
         for table in self.tables:
             data.define(table)
 
@@ -654,6 +661,12 @@ class Research:
         folder = self._legacy()
         if folder is None:
             return []
+        try:
+            stamp = (folder.stat().st_mtime_ns, sum(1 for _ in folder.iterdir()))
+        except OSError:
+            stamp = None
+        if stamp is not None and self._legacy_cache is not None and self._legacy_cache[0] == stamp:
+            return list(self._legacy_cache[1])
         fields = ', '.join(f'{name} := {name}' for name in LEGACY_METRICS)
         rows = self.data.scan_files(
             f"""
@@ -673,7 +686,7 @@ class Research:
             """,
             (str(folder / '*' / 'manifest.json'), str(folder / '*' / 'metrics.json'))).table.to_pylist()
         from strategy import canonical_strategy_id
-        return [{
+        headers = [{
             "id": row['id'], "run_id": row['run_id'] or row['id'],
             # Older archives used a bare short name or left module empty while
             # keeping a full strategy_id. Publish one canonical identity so the
@@ -697,6 +710,9 @@ class Research:
             "code_hash": None, "data_hash": row['data_hash'],
             "execution_hash": row['execution_hash'],
         } for row in rows]
+        if stamp is not None:
+            self._legacy_cache = (stamp, tuple(headers))
+        return headers
 
     def _legacy_documents(self, identity, names):
         """Read the named documents of one attempt, with the digest of each.
@@ -855,6 +871,237 @@ class Research:
         items.sort(key=lambda item: item['id'])
         return {"items": items[offset:offset + limit],
                 "total": len(items), "offset": offset, "limit": limit}
+
+    def _validation_ledger(self):
+        """Lightweight trial headers: project only needed JSON paths inside DuckDB."""
+        from strategy import canonical_strategy_id
+        lake_rows = self.data.scan(SQLQuery(
+            """SELECT run_id,
+                      COALESCE(json_extract_string(manifest, '$.status'), status) AS status,
+                      json_extract_string(manifest, '$.effective_config.module') AS module,
+                      json_extract_string(manifest, '$.strategy_id') AS strategy_id,
+                      json_extract(manifest, '$.parameters') AS parameters,
+                      TRY_CAST(json_extract_string(metadata, '$.metrics.sharpe') AS DOUBLE) AS sharpe,
+                      TRY_CAST(json_extract_string(metadata, '$.metrics.observations') AS BIGINT) AS observations
+               FROM runs ORDER BY run_id"""
+        )).table.to_pylist()
+        items = []
+        lake = set()
+        for row in lake_rows:
+            run_id = row['run_id']
+            lake.add(run_id)
+            params = json.loads(row['parameters']) if row['parameters'] else {}
+            items.append({
+                'id': run_id,
+                'strategy_id': canonical_strategy_id(row['module'], row['strategy_id']),
+                'status': row['status'],
+                'parameters': params if isinstance(params, dict) else {},
+                'metrics': {'sharpe': row['sharpe'], 'observations': row['observations']},
+            })
+        items.extend(self._legacy_headers())
+        items.sort(key=lambda item: item['id'])
+        return items, lake
+
+    def _equity_series_batch(self, run_ids):
+        """Fetch equity curves for multiple runs in a single DuckDB scan."""
+        from core import validation as check
+        ids = list(dict.fromkeys(run_ids))
+        if not ids:
+            return {}
+        placeholders = ', '.join('?' for _ in ids)
+        rows = self.data.scan(SQLQuery(
+            f'SELECT run_id, "at", equity FROM run_equity WHERE run_id IN ({placeholders}) ORDER BY run_id, position',
+            tuple(ids),
+        )).table.to_pylist()
+        grouped = {run_id: [] for run_id in ids}
+        for row in rows:
+            grouped[row['run_id']].append({'at': row['at'], 'equity': row['equity']})
+        return {run_id: check.returns_from_equity(points) for run_id, points in grouped.items()}
+
+    def validation(self, identity, peers=None, holdout_start=None, spends=(), *, include_gates=True, benchmarks=None):
+        """Multiple-testing and stability checks for one archived run.
+
+        Every archived attempt counts as a trial: the best of many tries is
+        not evidence until the number of tries is paid for.
+        """
+        import numpy as np
+        from math import sqrt
+        from core import validation as check
+
+        per_period = sqrt(252)
+        items, lake = self._validation_ledger()
+        trials = {}
+        considered = 0
+        for item in items:
+            metrics = item.get('metrics') or {}
+            if (str(item['id']).startswith('paper-') or item.get('status') != 'succeeded'
+                    or metrics.get('sharpe') is None or (metrics.get('observations') or 0) < 60):
+                continue
+            considered += 1
+            key = (item['strategy_id'], json.dumps(item.get('parameters') or {}, sort_keys=True,
+                                                   ensure_ascii=False, default=str))
+            if key not in trials or (metrics.get('observations') or 0) > (trials[key]['metrics'].get('observations') or 0):
+                trials[key] = item
+        sharpes = [(key[0], item['metrics']['sharpe'] / per_period) for key, item in trials.items()]
+        by_family = {}
+        for family, value in sharpes:
+            by_family[family] = by_family.get(family, 0) + 1
+
+        candidate = next((item for item in items if item['id'] == identity), None)
+        if candidate is None:
+            raise KeyError(identity)
+        family = candidate['strategy_id']
+        metrics = candidate.get('metrics') or {}
+        result = {
+            'id': identity, 'strategy_id': family,
+            'ledger': {'trials': len(sharpes), 'family_trials': by_family.get(family, 0),
+                       'runs_considered': considered,
+                       'by_strategy': [{'strategy_id': name, 'trials': count} for name, count in
+                                       sorted(by_family.items(), key=lambda pair: -pair[1])[:50]]},
+            'note': 'DSR 以全部存档尝试为多重检验次数，偏保守；尝试间相关会使有效次数更少。',
+        }
+
+        # Auto-stitch sibling intervals of the same multi-interval batch so DSR,
+        # Walk-Forward OOS, Benchmark comparison, and Stability evaluate the full
+        # cross-cycle history instead of penalizing an isolated 4-year slice.
+        siblings = [identity]
+        if "-interval-" in str(identity):
+            prefix = str(identity).rsplit("-interval-", 1)[0] + "-interval-"
+            siblings = sorted(
+                item['id'] for item in items
+                if str(item['id']).startswith(prefix)
+                and item.get('strategy_id') == family
+                and item.get('status') == 'succeeded'
+                and item['id'] in lake
+            ) or [identity]
+
+        if peers is None:
+            peers = [identity] + [item['id'] for key, item in trials.items()
+                                  if key[0] == family and item['id'] in lake and item['id'] != identity]
+        elif identity not in peers:
+            peers = [identity, *peers]
+        peers = [run for run in dict.fromkeys(peers) if run in lake][:30]
+        batch_ids = list(dict.fromkeys(([identity] if identity in lake else []) + siblings + peers))
+        series_map = self._equity_series_batch(batch_ids)
+
+        stitched_count = 1
+        if len(siblings) > 1 and all(sid in series_map for sid in siblings):
+            merged: dict[str, float] = {}
+            for sid in siblings:
+                s_dates, s_ret = series_map[sid]
+                for d, r in zip(s_dates, s_ret.tolist()):
+                    if d not in merged:
+                        merged[d] = r
+            if merged:
+                dates = sorted(merged.keys())
+                returns = np.asarray([merged[d] for d in dates], dtype=float)
+                stitched_count = len(siblings)
+            else:
+                dates, returns = (series_map[identity] if identity in series_map else ([], None))
+        else:
+            dates, returns = (series_map[identity] if identity in series_map else ([], None))
+
+        result['stitched_intervals'] = stitched_count
+        if returns is not None and len(returns) >= 3:
+            basis, summary = 'observed', check.moments(returns)
+        else:
+            basis = 'assumed_normal'
+            observations = int(metrics.get('observations') or 0)
+            sharpe = metrics.get('sharpe')
+            summary = {'n': observations, 'sharpe': None if sharpe is None else sharpe / per_period,
+                       'skew': 0.0, 'kurtosis': 3.0}
+        result['moments_basis'] = basis
+        result['moments'] = summary
+        for name, pool in (('dsr_global', [v for _, v in sharpes]),
+                           ('dsr_family', [v for f, v in sharpes if f == family])):
+            if summary['sharpe'] is None or len(pool) < 1:
+                result[name] = None
+                continue
+            try:
+                result[name] = check.deflated_sharpe(summary['sharpe'], summary['n'], summary['skew'],
+                                                     summary['kurtosis'], pool)
+            except ValueError as error:
+                result[name] = {'dsr': None, 'error': str(error)}
+        score = (result['dsr_global'] or {}).get('dsr')
+        result['verdict'] = (None if score is None else 'pass' if score >= 0.95
+                             else 'weak' if score >= 0.5 else 'fail')
+
+        result['pbo'], result['pbo_reason'] = None, None
+        if len(peers) < 2:
+            result['pbo_reason'] = '同一策略的存档回测不足两个，无法计算 PBO'
+        else:
+            table = {run: dict(zip(*series_map[run])) for run in peers}
+            common = sorted(set.intersection(*(set(values) for values in table.values())))
+            try:
+                matrix = np.asarray([[table[run][day] for run in peers] for day in common])
+                result['pbo'] = check.pbo(matrix)
+                result['pbo']['candidates'] = len(peers)
+                result['pbo']['periods'] = len(common)
+            except ValueError as error:
+                result['pbo_reason'] = str(error)
+
+        if returns is not None and len(returns):
+            result['stability'] = check.stability(dates, returns, split=holdout_start)
+        else:
+            result['stability'] = None
+            result['stability_reason'] = '旧版存档没有逐日净值，无法检验稳定性'
+
+        from core.reconciler import evaluate_walk_forward_series
+        result['walk_forward'] = (
+            evaluate_walk_forward_series(dates, returns, benchmarks, stitched_intervals=stitched_count)
+            if (returns is not None and len(returns) >= 315)
+            else None
+        )
+
+        if holdout_start is None:
+            result['holdout'] = None
+        else:
+            spent = {row['run_id'] for row in spends}
+            used = sum(1 for row in spends if row['strategy_id'] == family)
+            runs = self.data.scan(TableQuery('runs', columns=('run_id', 'strategy_id', 'last_at'))).table.to_pylist()
+            touched = sum(1 for row in runs if row['last_at'] and str(row['last_at'])[:10] >= holdout_start
+                          and row['run_id'] not in spent)
+            result['holdout'] = {'start': holdout_start, 'spends': used, 'touched_runs': touched}
+        if include_gates:
+            from core.gate import GateContext, initial_gate_steps, resolve_strategy_path, run_gate_phase
+            last_end = dates[-1] if dates else None
+            bench_cmp = None
+            if benchmarks is not None and dates and returns is not None and len(returns) >= 2:
+                try:
+                    try:
+                        series = benchmarks.series("nasdaq_composite_total_cny", dates[0], dates[-1])
+                    except Exception:
+                        series = benchmarks.series("nasdaq_composite_total_cny")
+                    pts = [(p["at"][:10], float(p["close"])) for p in (series.get("points") or [])
+                           if p.get("close") and p["close"] > 0 and dates[0] <= p["at"][:10] <= dates[-1]]
+                    if len(pts) >= 2:
+                        strat_ret = float(np.prod(1.0 + returns) - 1.0)
+                        bench_ret = pts[-1][1] / pts[0][1] - 1.0
+                        mid_idx = len(returns) // 2
+                        mid_day = dates[mid_idx]
+                        recent_pts = [c for d, c in pts if d >= mid_day]
+                        bench_cmp = {
+                            "start": dates[0], "end": dates[-1], "mid": mid_day,
+                            "strategy_return": strat_ret, "benchmark_return": bench_ret,
+                            "recent_strategy_return": float(np.prod(1.0 + returns[mid_idx:]) - 1.0),
+                            "recent_benchmark_return": (recent_pts[-1] / recent_pts[0] - 1.0) if len(recent_pts) >= 2 else None,
+                        }
+                except Exception:
+                    bench_cmp = None
+            ctx = GateContext(
+                strategy_id=family,
+                strategy_path=resolve_strategy_path(family),
+                end_date=last_end,
+                holdout_start=holdout_start,
+                run_id=identity,
+                validation_report=result,
+                benchmark_comparison=bench_cmp,
+            )
+            steps = initial_gate_steps()
+            run_gate_phase('pre', ctx, steps)
+            run_gate_phase('post', ctx, steps)
+            result['gates'] = steps
+        return result
 
     def console(self):
         """Cheap attempt counts for the live card.
@@ -1017,6 +1264,7 @@ def build_backend(root: Path) -> Protocol:
             or any(not isinstance(item, dict) or not item.get("id") for item in benchmarks_config)):
         raise ValueError("data registry datasets and benchmarks must be named records")
     from plugins.data import Settlement
+    from core.holdout import Holdout
     settlement_type = Settlement
     methods = Methods(data)
     sources_port = Collect(sources, methods)
@@ -1024,21 +1272,24 @@ def build_backend(root: Path) -> Protocol:
     backtests = KernelBacktestPort(
         data, settlement_type, benchmarks,
         datasets=datasets, research=Research(data),
+        holdout=Holdout(project / "data" / "holdout.json", data),
     )
     from radar import Radar
     radar = Radar(data)
+    views = Views(data, sources)
     commands = CommandPort(project, backtests, data, console=(
         ("collection", "行情采集 · 数据源", "collection.automatic", sources_port.console),
+        ("data", "数据质量 · 完整性", "data.check", views.console),
         ("research", "策略研究 · 回测", "research.runs", backtests.console),
         ("radar", "国家队雷达", "radar.flow", radar.console),
     ))
-    return Protocol(Modules(backtests, backtests, CollectionPort(sources_port), Views(data, sources), commands, radar))
+    return Protocol(Modules(backtests, backtests, CollectionPort(sources_port), views, commands, radar))
 
 
 class KernelBacktestPort:
     """把固定 Kernel 适配成统一协议中的一个端口。"""
 
-    def __init__(self, data: DataPort, settlement_type, benchmarks=None, *, datasets=(), research=None) -> None:
+    def __init__(self, data: DataPort, settlement_type, benchmarks=None, *, datasets=(), research=None, holdout=None) -> None:
         if not callable(settlement_type):
             raise TypeError("settlement plugin must be callable")
         from core.kernel import Kernel
@@ -1047,6 +1298,7 @@ class KernelBacktestPort:
         self._benchmarks = benchmarks
         self._datasets = tuple(datasets)
         self._research = research if research is not None else Research(data)
+        self._holdout = holdout
         self._jobs: dict[str, dict] = {}
         self._jobs_lock = threading.Lock()
         self._latest_job: str | None = None
@@ -1100,6 +1352,18 @@ class KernelBacktestPort:
             if not isinstance(data, dict):
                 raise TypeError("operation data must be an object")
             return self._research.detail(data["id"], data.get("offset", 0), data.get("limit", 50))
+        if operation == "research.validation":
+            if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+                raise TypeError("research.validation requires an id")
+            peers = data.get("peers")
+            if peers is not None and (not isinstance(peers, list) or any(not isinstance(i, str) for i in peers)):
+                raise TypeError("peers must be a list of run ids")
+            with self._data.transaction(readonly=True):
+                return self._research.validation(
+                    data["id"], peers,
+                    self._holdout.start if self._holdout else None,
+                    self._holdout.spends() if self._holdout else (),
+                    benchmarks=self._benchmarks)
         if operation == "research.benchmarks":
             return self._benchmarks.list()
         if operation == "research.benchmark":
@@ -1107,23 +1371,58 @@ class KernelBacktestPort:
                 raise TypeError("operation data must be an object")
             return self._benchmarks.series(data["id"], data.get("start"), data.get("end"))
         if operation == "backtest.submit":
-            request = parse_backtest_request(data)
-            return self._submit(request, _search(data, request))
+            data, request, search = self._guarded(data)
+            return self._submit(request, search)
         if operation == "backtest.job":
             return self._job(data if isinstance(data, dict) else {})
         if operation != "backtest.run":
             raise BacktestError("unsupported_operation", operation)
-        request = parse_backtest_request(data)
-        search = _search(data, request)
+        data, request, search = self._guarded(data)
         job = self._new_job(request, search)
         return PortResult(
             "resource", "lianghua:backtest-result",
             "urn:lianghua:ui:output:backtest.run:v1", self._work(job, request, search),
         )
 
+    def _guarded(self, data):
+        """Parse a run request and apply the frozen out-of-sample lock to it."""
+        opt_in = False
+        if isinstance(data, dict) and "holdout" in data:
+            data = dict(data)
+            opt_in = data.pop("holdout") is True
+        request = parse_backtest_request(data)
+        search = _search(data, request)
+        if self._holdout is not None:
+            from core.holdout import request_hash
+            self._holdout.check(request, request_hash(request), opt_in, search is not None)
+        return data, request, search
+
     def _value(self, request: BacktestRequest, search: SearchSpec | None,
                progress=None) -> JsonObject:
         """Run one backtest (or one search) and save what it produced."""
+        from core.gate import GateContext, initial_gate_steps, resolve_strategy_path, run_gate_phase
+
+        steps = progress["gates"] if (progress is not None and "gates" in progress) else initial_gate_steps()
+        ctx = GateContext(
+            strategy_id=request.strategy_id,
+            strategy_path=resolve_strategy_path(request.strategy_id),
+            end_date=request.end.date().isoformat(),
+            holdout_start=self._holdout.start if self._holdout else None,
+            run_id=request.run_id,
+        )
+
+        def _sync(_steps):
+            if progress is not None:
+                with self._jobs_lock:
+                    progress["gates"] = [dict(item) for item in _steps]
+
+        if progress is not None:
+            with self._jobs_lock:
+                progress["phase"] = "gates_pre"
+        run_gate_phase("pre", ctx, steps, on_update=_sync)
+        if progress is not None:
+            with self._jobs_lock:
+                progress["phase"] = "search" if search else "run"
         try:
             if search is None:
                 result = self._kernel.run(request)
@@ -1144,6 +1443,21 @@ class KernelBacktestPort:
         if search is None:
             value = _result_data(result, request, self._benchmarks)
             save_backtest(self._data, request, value)
+            if progress is not None:
+                with self._jobs_lock:
+                    progress["phase"] = "gates_post"
+            try:
+                with self._data.transaction(readonly=True):
+                    ctx.validation_report = self._research.validation(
+                        request.run_id, None,
+                        self._holdout.start if self._holdout else None,
+                        self._holdout.spends() if self._holdout else (),
+                        include_gates=False,
+                    )
+            except Exception:
+                ctx.validation_report = None
+            run_gate_phase("post", ctx, steps, on_update=_sync)
+            value["gates"] = [dict(item) for item in steps]
         else:
             try:
                 value = self._save_search(request, search, result)
@@ -1165,11 +1479,12 @@ class KernelBacktestPort:
     # would otherwise queue behind a lock it cannot see.
 
     def _new_job(self, request: BacktestRequest, search: SearchSpec | None) -> dict:
+        from core.gate import initial_gate_steps
         job = {"job_id": uuid4().hex, "run_id": request.run_id,
-               "status": "running", "phase": "search" if search else "run",
+               "status": "running", "phase": "gates_pre",
                "trials_done": 0, "trials_total": search.max_trials if search else 0,
                "started_at": datetime.now().isoformat(), "finished_at": None,
-               "error": None, "code": None, "value": None}
+               "error": None, "code": None, "value": None, "gates": initial_gate_steps()}
         with self._jobs_lock:
             if self._jobs.get(self._latest_job, {}).get("status") == "running":
                 raise BacktestError("busy", "a backtest is already running")
@@ -1626,7 +1941,7 @@ class CommandPort:
             book = paper.report(self._root)
             if not book["rows"]:
                 raise ValueError("paper ledger has not been opened")
-            if book["config"] and book["config"] != config.name:
+            if book["config"] and (self._root / book["config"]).resolve() != config.resolve():
                 raise ValueError("paper account has a different frozen method")
             plan = paper.active_plan(book)
             if not plan:
@@ -1665,26 +1980,34 @@ class CommandPort:
     def _watch_paper(self):
         from zoneinfo import ZoneInfo
         zone = ZoneInfo("Asia/Shanghai")
+        next_check = 0.0
         while not self._stop_console.wait(1):
             now = datetime.now(zone)
+            check = time.monotonic() >= next_check
+            trading = paper.continuous(now.strftime("%H:%M:%S"))
+            if not (check or trading):
+                continue
             try:
-                if now.hour >= 15:
-                    with self._paper_lock:
-                        paper.expire_orders(self._root, now)
-                    self._stop_console.wait(55)
-                    continue
-                if not paper.continuous(now.strftime("%H:%M:%S")):
-                    continue
                 with self._paper_lock:
+                    if check:
+                        next_check = time.monotonic() + 60
+                        if now.hour >= 15:
+                            paper.expire_orders(self._root, now)
                     book = paper.report(self._root)
+                    if not book.get("config"):
+                        continue
+                    day = paper.due_close(book, now) if check else None
                     plan = paper.active_plan(book) or {}
-                    if plan.get("next_session") != now.date().isoformat():
+                    if not day and not (trading and plan.get("next_session") == now.date().isoformat()):
                         continue
                     config = (self._root / book["config"]).resolve()
                     if self._root not in config.parents:
                         raise ValueError("paper config outside project")
-                    self._paper_execute_open(config)
-                    self._paper_job.update(status="succeeded", error=None)
+                    if day:
+                        self._advance_account(config, day)
+                    else:
+                        self._paper_execute_open(config)
+                        self._paper_job.update(status="succeeded", error=None)
             except Exception as error:
                 self._paper_job.update(status="failed", error=str(error))
                 with self._paper_lock:
@@ -1785,31 +2108,37 @@ class CommandPort:
             document = json.loads(config.read_text(encoding="utf-8"))
             request = {key: value for key, value in document.items() if key != "intervals"}
             book = paper.report(self._root)
-            if book["config"] and book["config"] != config.name:
+            if book["config"] and (self._root / book["config"]).resolve() != config.resolve():
                 raise ValueError("paper account has a different frozen method")
             zone = ZoneInfo("Asia/Shanghai")
             now = datetime.now(zone)
             plan = paper.active_plan(book)
-            if (book["rows"] and plan and plan.get("next_session") == now.date().isoformat()
+            if (not end and book["rows"] and plan and plan.get("next_session") == now.date().isoformat()
                     and paper.continuous(now.strftime("%H:%M:%S"))):
                 self._paper_execute_open(config)
                 self._paper_job.update(status="succeeded", error=None, finished_at=datetime.now().isoformat())
                 return
             dataset = request["dataset_id"]
+            hold_catchup = bool(book["rows"] and not book.get("plan") and not book.get("session"))
+            latest_session = self._latest_dataset_session(dataset)
             if not end:
-                end = self._latest_dataset_session(dataset)
+                end = latest_session
+            elif hold_catchup and latest_session and end > latest_session:
+                end = latest_session
             if not end:
                 raise ValueError("paper requires the latest priced session")
             closing = datetime.fromisoformat(end + "T15:00:00").replace(tzinfo=zone)
             if now < closing:
                 raise ValueError("paper session has not closed")
+            if book["rows"] and end != book["today"]["at"] and not (book.get("session") or book["today"])["positions"]:
+                self._traded(dataset, end)
             self._ensure_adjust_calendar(dataset, end)
             request.update(start=book["paper_start"] or end, end=end, accounting="account",
                            run_id=f"paper-{uuid4().hex[:12]}", benchmark_id="hs300")
             if not book["rows"]:
                 self._traded(dataset, end)
                 cash = float(request["initial_cash"])
-                paper.record(self._root, config=config.name, strategy=request["module"], start=end,
+                paper.record(self._root, config=config.relative_to(self._root).as_posix(), strategy=request["module"], start=end,
                              run_id=request["run_id"], last_at=end, final_equity=cash,
                              initial_cash=cash, equity=[{"at": end, "equity": cash}])
             elif book["today"]["at"] != end:
@@ -1817,34 +2146,51 @@ class CommandPort:
                 active_plan = (session["executed_plan"]
                                if isinstance(session, dict) and session.get("at") == end
                                else book["plan"])
-                if not active_plan or active_plan["next_session"] != end or active_plan["as_of"] != book["today"]["at"]:
+                if not hold_catchup and (not active_plan or active_plan["next_session"] != end or active_plan["as_of"] != book["today"]["at"]):
                     raise ValueError("no saved instructions for this session")
-                account = session or book["rows"][-1]
-                held = set(account["positions"])
-                marks = {}
-                if held:
-                    from market import adjust_calendar
-                    coverage = adjust_calendar(self._data, dataset)
-                    if any(str(event.get("ex_date", ""))[:10] == end and
-                           normalize_security_id(event["code"]) in book["today"]["positions"]
-                           for event in (coverage or {}).get("events", ()) if event.get("code")):
-                        raise ValueError("corporate action requires account reconciliation")
-                    ref = self._data.manifest(dataset)["inputs"]["bars"]
-                    aliases = sorted(held | {sym.split(".")[-1] for sym in held})
-                    rows = self._data.table(ref, filters=(Filter("date", "eq", end),
-                                            Filter("code", "in", tuple(aliases))),
-                                            columns=("code", "close")).to_pylist()
-                    for item in rows:
-                        if item["close"] is not None:
-                            sym = normalize_security_id(str(item["code"]))
-                            price = float(item["close"])
-                            if sym in marks and marks[sym] != price:
-                                raise ValueError(f"conflicting closing prices for {sym}")
-                            marks[sym] = price
-                paper.close_observed(self._root, book, end, marks)
+                if hold_catchup:
+                    cal_raw = self._data.calendar(dataset)
+                    all_sessions = [str(s)[:10] for s in (cal_raw.get("sessions") or () if isinstance(cal_raw, Mapping) else cal_raw)]
+                    close_days = [s for s in all_sessions if book["today"]["at"] < s <= end]
+                    if not close_days:
+                        close_days = [end]
+                else:
+                    close_days = [end]
+                for close_day in close_days:
+                    cur_book = paper.report(self._root)
+                    cur_session = cur_book.get("session")
+                    account = cur_session or cur_book["rows"][-1]
+                    held = set(account["positions"])
+                    marks = {}
+                    if held:
+                        from market import adjust_calendar
+                        coverage = adjust_calendar(self._data, dataset)
+                        if any(str(event.get("ex_date", ""))[:10] == close_day and
+                               normalize_security_id(event["code"]) in cur_book["today"]["positions"]
+                               for event in (coverage or {}).get("events", ()) if event.get("code")):
+                            raise ValueError("corporate action requires account reconciliation")
+                        ref = self._data.manifest(dataset)["inputs"]["bars"]
+                        aliases = sorted(held | {sym.split(".")[-1] for sym in held})
+                        rows = self._data.table(ref, filters=(Filter("date", "eq", close_day),
+                                                Filter("code", "in", tuple(aliases))),
+                                                columns=("code", "close")).to_pylist()
+                        for item in rows:
+                            if item["close"] is not None:
+                                sym = normalize_security_id(str(item["code"]))
+                                price = float(item["close"])
+                                if sym in marks and marks[sym] != price:
+                                    raise ValueError(f"conflicting closing prices for {sym}")
+                                marks[sym] = price
+                    paper.close_observed(self._root, cur_book, close_day, marks, allow_hold_only=hold_catchup)
             refreshed = paper.report(self._root)
             if not refreshed["plan"] and not refreshed.get("session"):
-                paper.save_plan(self._root, self._paper_plan(request, end))
+                cal_raw = self._data.calendar(dataset)
+                all_sessions = [str(s)[:10] for s in (cal_raw.get("sessions") or () if isinstance(cal_raw, Mapping) else cal_raw)]
+                future = [s for s in all_sessions if s > end]
+                next_open = (datetime.fromisoformat(future[0] + "T09:25:00").replace(tzinfo=zone)
+                             if future else None)
+                if next_open is None or now < next_open:
+                    paper.save_plan(self._root, self._paper_plan(request, end))
             self._compare_paper(request, refreshed["rows"])
             self._paper_job.update(status="succeeded", error=None, finished_at=datetime.now().isoformat())
         except BaseException as error:  # noqa: BLE001 - the job must report, not raise
@@ -1855,7 +2201,7 @@ class CommandPort:
         from protocol import Bar
         row = rows[-1]
         plan = row.get("executed_plan") or {}
-        if "quantity" in row.get("backtest", {}) or not plan.get("submission") or row.get("source") != "sina_best_quote":
+        if not paper.needs_comparison(row):
             return
         previous = rows[-2]
         symbols = set(previous["positions"]) | {o["symbol"] for o in plan["orders"]}
@@ -2033,6 +2379,65 @@ class CommandPort:
                               "urn:lianghua:ui:output:service.info:v1", {"root": str(self._root)})
         if operation == "system.console":
             return self._snapshot if self._snapshot is not None else self._read_console()
+        if operation == "paper.reconcile":
+            from core.reconciler import reconcile
+            payload = data if isinstance(data, dict) else {}
+            dry_run = payload.get("dry_run", True) is not False
+            allocator_id = str(payload.get("allocator") or "inverse_vol")
+            max_pillars = int(payload.get("max_pillars") or 4)
+            with self._data.transaction(readonly=True):
+                result = reconcile(
+                    self._root,
+                    self._backtests._research,
+                    self._backtests._benchmarks,
+                    dry_run=dry_run,
+                    allocator_id=allocator_id,
+                    max_pillars=max_pillars,
+                )
+            return PortResult("resource", "lianghua:paper-reconcile",
+                              "urn:lianghua:ui:output:paper.reconcile:v1", result)
+        if operation == "paper.selection":
+            return PortResult("resource", "lianghua:paper-selection",
+                              "urn:lianghua:ui:output:paper.selection:v1",
+                              paper.selection_state(self._root))
+        if operation == "paper.select":
+            if not isinstance(data, dict):
+                raise TypeError("operation data must be an object")
+            action = data.get("action")
+            if action == "rollback":
+                state = paper.rollback_selection(self._root, str(data.get("archive_id") or ""))
+            elif action == "switch":
+                state = paper.switch_selection(
+                    self._root,
+                    data.get("strategies") or [],
+                    reason=str(data.get("reason") or "manual_switch"),
+                )
+            elif action == "configure_factors":
+                state = paper.configure_live_factors(
+                    self._root,
+                    data.get("factors") or [],
+                    weight_method=str(data.get("weight_method") or "dynamic_ridge"),
+                    ridge_halflife=int(data.get("ridge_halflife") or 90),
+                    positions=int(data.get("positions") or 15),
+                    reason=str(data.get("reason") or "ui_factor_config"),
+                )
+            elif action == "reset":
+                state = paper.reset_ledger(self._root, reason=str(data.get("reason") or "manual_reset"))
+                cfg_rel = (state.get("active") or {}).get("config")
+                if cfg_rel and (self._paper_command is None or not self._paper_command.is_alive()):
+                    cfg_path = (self._root / cfg_rel).resolve()
+                    if self._root in cfg_path.parents and cfg_path.is_file():
+                        self._paper_job = {"status": "running", "config": cfg_path.name,
+                                           "started_at": datetime.now().isoformat(),
+                                           "finished_at": None, "error": None, "run_id": None}
+                        self._paper_command = threading.Thread(
+                            target=self._paper_work, args=(cfg_path, None), daemon=True,
+                        )
+                        self._paper_command.start()
+            else:
+                raise ValueError("paper.select action must be 'switch', 'rollback', or 'reset'")
+            return PortResult("resource", "lianghua:paper-selection",
+                              "urn:lianghua:ui:output:paper.select:v1", state)
         if operation == "paper.report":
             # Reads the append-only ledger only: no catalog scan, no backtest.
             # A page that costs a replay to open is a page nobody opens.
@@ -2046,7 +2451,20 @@ class CommandPort:
                 raise TypeError("operation data must be an object")
             if self._paper_command is not None and self._paper_command.is_alive():
                 raise ValueError("a paper advance is already running")
-            config = Path(_text(data, "config"))
+            raw_cfg = str(data.get("config") or "").strip()
+            if not raw_cfg or raw_cfg == "auto":
+                book = paper.report(self._root)
+                active_cfg = book.get("config")
+                if not active_cfg:
+                    self._paper_job = {"status": "succeeded", "config": None,
+                                       "started_at": datetime.now().isoformat(),
+                                       "finished_at": datetime.now().isoformat(),
+                                       "error": None, "run_id": None}
+                    return PortResult("resource", "lianghua:paper",
+                                      "urn:lianghua:ui:output:paper.advance:v1", self._paper_state())
+                config = (self._root / active_cfg).resolve()
+            else:
+                config = Path(_text(data, "config"))
             if not config.is_absolute() or self._root not in config.parents:
                 raise ValueError("paper config must be a file inside the project")
             self._paper_job = {"status": "running", "config": config.name,
@@ -2098,7 +2516,7 @@ class CommandPort:
                 request = {**common, "run_id": run_id,
                            "start": interval.get("start"), "end": interval.get("end")}
                 try:
-                    parse_backtest_request(request)
+                    parse_backtest_request({k: v for k, v in request.items() if k != "holdout"})
                 except BacktestError as error:
                     raise BacktestError(
                         error.code,
@@ -2237,12 +2655,13 @@ def _job_view(job: dict | None) -> JsonObject:
     if job is None:
         return {"job_id": None, "run_id": None, "running": False, "status": "idle", "phase": None,
                 "trials_done": 0, "trials_total": 0, "started_at": None,
-                "finished_at": None, "error": None, "code": None, "result": None}
+                "finished_at": None, "error": None, "code": None, "result": None, "gates": []}
     return {"job_id": job["job_id"], "run_id": job["run_id"], "running": job["status"] == "running",
             "status": job["status"], "phase": job["phase"],
             "trials_done": job["trials_done"], "trials_total": job["trials_total"],
             "started_at": job["started_at"], "finished_at": job["finished_at"],
-            "error": job["error"], "code": job["code"], "result": job["value"]}
+            "error": job["error"], "code": job["code"], "result": job["value"],
+            "gates": [dict(item) for item in job.get("gates", [])]}
 
 
 def _tracked(updater, job: dict | None):

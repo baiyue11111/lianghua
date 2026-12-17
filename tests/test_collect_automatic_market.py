@@ -515,6 +515,24 @@ class AutomaticMarketTests(unittest.TestCase):
         self.collect.run({'market': 'TEST', 'command': 'latest', 'end': '2026-11-13'})
         self.assertEqual(calls[0]['start'], '2026-11-11')
 
+    def test_check_groups_same_dates_and_preserves_security_order_and_gaps(self):
+        source = self.collect.sources.register({
+            'id': 'daily', 'name': 'Daily', 'method': 'daily', 'data_type': 'daily',
+            'frequency': 'daily', 'dataset_id': 'test', 'fields': ['close'], 'defaults': {}})
+        self.bus.put_rows('prices', [{'code': 'sh.600000', 'date': '2026-11-10', 'close': 10.0}],
+                          keys=('code', 'date'))
+        self.bus.bind('daily', 'bars', 'lake:prices')
+        methods = self.collect.methods
+        codes = ['sh.600001', 'sh.600000']
+        span = dict(start='2026-11-10', end='2026-11-10')
+        expected = [methods.inspect(source, dict(span, codes=[code]))['coverage'] for code in codes]
+        self.assertEqual([row['complete'] for row in expected], [False, True])
+        with patch.object(methods, 'daily_coverage', wraps=methods.daily_coverage) as inspect:
+            result = self.collect.run(dict(span, market='TEST', command='check', codes=codes))
+            inspect.assert_called_once()
+        self.assertEqual([p['coverage'] for p in result['plans']], expected)
+        self.assertEqual([p['request']['codes'] for p in result['plans']], [[c] for c in codes])
+
     def test_check_market_scoped_source_reports_unknown_coverage(self):
         self.collect.sources.register({'id': 'events', 'name': 'Events', 'method': 'fixture',
             'frequency': 'daily', 'defaults': {}, 'dataset_id': 'test',

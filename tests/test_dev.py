@@ -120,6 +120,71 @@ class ServingPredicateTests(unittest.TestCase):
             ok, evidence = dev.frontend_serving(host, port, Path('.'))
         self.assertTrue(ok, evidence)
 
+    def test_vite_hmr_timestamp_and_relative_base_pass_frontend_serving(self):
+        # After any HMR edit, Vite rewrites /src/main.tsx to /src/main.tsx?t=<ms>.
+        # An exact closing-quote check falsely brands our own live Vite as impostor.
+        for tag in (
+            '<script type="module" src="/src/main.tsx?t=1765289812345"></script>',
+            '<script type="module" src="./src/main.tsx?t=1765289812345"></script>',
+            "<script type='module' src='/src/main.tsx'></script>",
+        ):
+            with self.subTest(tag=tag):
+                responses = iter([
+                    (200, 'export function createHotContext() {}'),
+                    (200, tag),
+                ])
+                with patch('dev.http_get', side_effect=lambda *a, **kw: next(responses)):
+                    ok, evidence = dev.frontend_serving('127.0.0.1', 3000, Path('.'))
+                self.assertTrue(ok, evidence)
+
+    def test_http_get_sends_html_accept_header(self):
+        seen = {}
+        class FakeConn:
+            def __init__(self, host, port, timeout=None): pass
+            def request(self, method, path, headers=None): seen.update(headers or {})
+            def getresponse(self):
+                return type('R', (), {'status': 200, 'read': lambda self, n=-1: b'ok'})()
+            def close(self): pass
+        with patch('dev.http.client.HTTPConnection', FakeConn):
+            status, body = dev.http_get('127.0.0.1', 3000, '/')
+        self.assertEqual((status, body), (200, 'ok'))
+        self.assertIn('text/html', seen.get('Accept', ''))
+
+
+class ProcessGroupLifecycleTests(unittest.TestCase):
+    def test_frontend_command_invokes_vite_directly_when_installed(self):
+        with TemporaryDirectory() as folder:
+            web = Path(folder)
+            vite = web / 'node_modules' / 'vite' / 'bin' / 'vite.js'
+            vite.parent.mkdir(parents=True)
+            vite.touch()
+            with patch('dev.shutil.which', return_value='/usr/bin/node'):
+                cmd = dev.frontend_command(web)
+            self.assertEqual(cmd, ['/usr/bin/node', str(vite), '--strictPort'])
+
+    def test_stop_processes_kills_surviving_grandchild_after_wrapper_exits(self):
+        # Reproduce the npm->sh->vite leak: leader spawns a grandchild that ignores
+        # SIGTERM, then the leader exits immediately. stop_processes must still reap
+        # the whole process group (escalating to SIGKILL) with zero orphans left.
+        with TemporaryDirectory() as folder:
+            pid_file = Path(folder) / 'grandchild.pid'
+            script = (
+                "import os, signal, subprocess, sys, time; "
+                "child = subprocess.Popen([sys.executable, '-c', "
+                "\"import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)\"]); "
+                f"open({str(pid_file)!r}, 'w').write(str(child.pid)); "
+            )
+            wrapper = subprocess.Popen([sys.executable, '-c', script], start_new_session=True)
+            wrapper.wait(timeout=5)  # leader already exited!
+            grandchild_pid = int(pid_file.read_text().strip())
+            try:
+                os.kill(grandchild_pid, 0)  # confirm grandchild survived leader exit
+            except OSError:
+                self.fail('grandchild should still be alive before stop_processes')
+            dev.stop_processes([wrapper], timeout=0.2)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(grandchild_pid, 0)
+
 
 class SupervisorTests(unittest.TestCase):
     def test_a_task_scoped_supervisor_is_named(self):

@@ -11,7 +11,7 @@ import re
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
-from protocol import DataError, Filter, SQLQuery, TableDef, TableQuery, _calendar_facts, _calendar_covers
+from protocol import DataError, Filter, TableDef, TableQuery, _calendar_facts, _calendar_covers
 from .methods import DEFAULT_METHODS, source_block
 
 # A job has three states and one outcome. "How it ended" is not a state: nothing
@@ -914,18 +914,24 @@ class Collect:
                     absent = [day for days in missing.values() for day in days]
                     request['start'] = min(absent) if absent else end
             if command == 'check':
-                for code in codes or [None]:
-                    unit = {**request, **({'codes': [code]} if code is not None else {})}
-                    if starts is not None:
-                        if not starts.get(code):
-                            raise ValueError('collection start is unknown: ' + code)
-                        unit['start'] = starts[code]
-                    if code is None:
-                        plans.append({'data': kind, 'request': unit,
-                                      'coverage': {'complete': False, 'status': 'unknown'}})
-                        continue
-                    plans.append({'data': kind, 'request': unit,
-                                  'coverage': self.methods.inspect(source, unit)['coverage']})
+                if not codes:
+                    plans.append({'data': kind, 'request': request,
+                                  'coverage': {'complete': False, 'status': 'unknown'}})
+                    continue
+                groups = {}
+                for code in codes:
+                    start = starts.get(code) if starts is not None else request['start']
+                    if not start:
+                        raise ValueError('collection start is unknown: ' + code)
+                    groups.setdefault(start, []).append(code)
+                checked = {}
+                for start, group in groups.items():
+                    batch = {**request, 'start': start, 'codes': group}
+                    checked.update(self.methods.check_codes(source, batch))
+                for code in codes:
+                    unit = {**request, 'start': starts[code] if starts is not None else request['start'],
+                            'codes': [code]}
+                    plans.append({'data': kind, 'request': unit, 'coverage': checked[code]})
                 continue
             requests.append((source, self.methods.prepare_request(source, request), starts, missing, not market_scope))
         uncovered, uncovered_codes, uncovered_spans = None, set(), []
@@ -1633,11 +1639,56 @@ class Collect:
             elif self._due(schedule, now):
                 dispatch(self._tick_source, schedule, now)
 
+    def _quote_next_open(self, source_id, now):
+        """Return next session-open epoch when a live quote source is outside market hours."""
+        try:
+            source = self.sources.get(source_id)
+        except Exception:
+            return None
+        if source.get('data_type') != 'quotes':
+            return None
+        reg = self.sources.describe()
+        radar = next((r for r in reg.get('radars', ()) if r.get('source') == source_id and r.get('calendar')), None)
+        cal_key = radar['calendar'] if radar else source.get('calendar')
+        if not cal_key:
+            return None
+        market = next((m for m in reg.get('markets', ())
+                       if m.get('calendar') == cal_key and m.get('session_open') and m.get('session_close')), None)
+        if market is None:
+            return None
+        try:
+            sessions, _ = self._market_calendar(market)
+        except CalendarCoverageError:
+            return None
+        if not sessions:
+            return None
+        zone = ZoneInfo(market.get('timezone') or (radar or {}).get('timezone') or 'Asia/Shanghai')
+        local = datetime.fromtimestamp(now, zone)
+        today = local.date()
+        open_t = datetime.strptime(market['session_open'], '%H:%M').time()
+        close_t = datetime.strptime(market['session_close'], '%H:%M').time()
+        open_dt = datetime.combine(today, open_t, tzinfo=zone) - timedelta(minutes=10)
+        close_dt = datetime.combine(today, close_t, tzinfo=zone) + timedelta(minutes=10)
+        if today in sessions and open_dt <= local <= close_dt:
+            return None
+        if today in sessions and local < open_dt:
+            return open_dt.timestamp()
+        next_day = next((day for day in sessions if day > today), None)
+        if next_day is None:
+            return now + 3600
+        return (datetime.combine(next_day, open_t, tzinfo=zone) - timedelta(minutes=10)).timestamp()
+
     def _tick_source(self, schedule, now):
         source_id = schedule["source_id"]
         with self._lock:
             if self._closed or self._state('collection_schedules', source_id) != schedule:
                 return
+        parked_until = self._quote_next_open(source_id, now)
+        if parked_until is not None:
+            with self._lock:
+                if self._state('collection_schedules', source_id) == schedule:
+                    self._state('collection_schedules', source_id, {**schedule, "next_at": parked_until})
+            return
         request = dict(schedule.get("request", {}))
         if schedule.get("window_days", 0) and "start" in request and "end" in request:
             today = datetime.fromtimestamp(now, ZoneInfo("Asia/Shanghai")).date()
@@ -1753,12 +1804,62 @@ class Collect:
         if not item.get("fix"):
             raise ValueError("doctor item is not repairable")
         request = dict(item["fix"] if isinstance(item["fix"], dict) else {})
+        if request.get("kind") == "normalize_suspended":
+            return self._normalize_suspended_bars()
         if max_tasks:
             request["max_tasks"] = max_tasks
         return self._fetch_only(request)
 
     def _doctor_plan(self):
-        return self.data.doctor_report()["items"]
+        from market.views import Views
+        return Views(self.data, self.sources).doctor_report()["items"]
+
+    def _normalize_suspended_bars(self):
+        """Fill tradestatus=0 on unambiguous suspended bars (vol=0, amt=0, OHLC == prev day)."""
+        import pyarrow as pa
+        from market.views import Views
+        from protocol import Filter, SQLQuery, TableQuery, TableWrite
+        views = Views(self.data, self.sources)
+        tables = views._tables("daily", observed=True)
+        total = 0
+        repaired_tables = []
+        for ref in tables:
+            name = ref[5:] if ref.startswith("lake:") else ref
+            definition = self.data.definition(name)
+            if not {"code", "date", "open", "close", "volume", "amount", "tradestatus"} <= set(definition.columns):
+                continue
+            qname = '"' + name.replace('"', '""') + '"'
+            arrow_tbl = self.data.scan(SQLQuery(
+                f"""WITH ordered AS (
+                        SELECT *, LAG(open) OVER (PARTITION BY code ORDER BY date) AS _po,
+                                  LAG(close) OVER (PARTITION BY code ORDER BY date) AS _pc
+                        FROM {qname}
+                    )
+                    SELECT * EXCLUDE (_po, _pc) FROM ordered
+                    WHERE tradestatus IS NULL
+                      AND coalesce(volume, 0) = 0 AND coalesce(amount, 0) = 0
+                      AND open = _po AND close = _pc"""
+            )).table
+            rows = arrow_tbl.to_pylist()
+            if not rows:
+                continue
+            for row in rows:
+                row["tradestatus"] = 0.0
+            repaired_tbl = pa.Table.from_pylist(rows, schema=arrow_tbl.schema)
+            with self.data.transaction():
+                for row in rows:
+                    self.data.delete(TableQuery(name, (
+                        Filter("code", "eq", row["code"]),
+                        Filter("date", "eq", row["date"]),
+                    )))
+                self.data.write(TableWrite(name, repaired_tbl))
+            total += len(rows)
+            repaired_tables.append({"table": name, "repaired_rows": len(rows)})
+        return {
+            "running": False, "status": "finished", "outcome": "succeeded",
+            "kind": "normalize_suspended", "repaired_rows": total,
+            "tables": repaired_tables,
+        }
 
 
 

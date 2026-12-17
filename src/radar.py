@@ -1,620 +1,340 @@
 """Independent monitoring of standard timestamped observations."""
-from collections import Counter, defaultdict
-from datetime import datetime, time, timezone
+from bisect import bisect_right
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, time, timedelta, timezone
 from math import isfinite
 from statistics import median
 from time import monotonic
 from zoneinfo import ZoneInfo
 
 from protocol import DataError, SQLQuery
+from collect.macro import (
+    MacroRadar,
+    _FAIL_TTL,
+    _LAG_TTL,
+    _SHANGHAI,
+    ny_expected_window as _ny_vix_window,
+    parse_series_csv as _parse_vix_csv,
+)
+
+_SCAN_KEYS = ('source', 'catalogue', 'name_field', 'calendar', 'timezone',
+              'window_days', 'min_samples', 'threshold', 'tolerance_seconds')
+_qi = lambda n: '"' + n.replace('"', '""') + '"'
+_iso = lambda v: v.isoformat() if hasattr(v, 'isoformat') else (str(v) if v is not None else None)
 
 
-def turnover(rows, now, *, sessions, timezone_name, window_days=20, min_samples=5,
-             threshold=3, tolerance_seconds=300):
+def _num(v, msg, *, gt=None, ge=None):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v) or (gt is not None and v <= gt) or (ge is not None and v < ge):
+        raise ValueError(msg)
+
+
+def turnover(rows, now, *, sessions, timezone_name, window_days=20, min_samples=5, threshold=3, tolerance_seconds=300):
     """Compare cumulative turnover with earlier sessions at the same time."""
-    zone = ZoneInfo(timezone_name)
-    sessions = sorted(set(sessions))
-    observations = []
+    zone, sset, obs = ZoneInfo(timezone_name), set(sessions), []
     for row in rows:
         at = datetime.fromisoformat(row['data_at'])
-        if at.tzinfo is None:
-            raise ValueError('quote timestamp must include its timezone')
-        if at > now:
-            raise ValueError('quote timestamp is in the future')
-        for field in ('amount', 'volume', 'price'):
-            value = row.get(field)
-            if value is not None and (isinstance(value, bool) or not isfinite(value) or value < 0):
+        if at.tzinfo is None or at > now:
+            raise ValueError('quote timestamp must include timezone and not be in the future')
+        for f in ('amount', 'volume', 'price'):
+            v = row.get(f)
+            if v is not None and (isinstance(v, bool) or not isfinite(v) or v < 0):
                 raise ValueError('quote values must be finite and non-negative')
         stamp = at.astimezone(zone)
-        if stamp.date().isoformat() in sessions:
-            observations.append((stamp, row))
-    empty = dict(at=None, price=None, volume=None, amount=None, baseline=None,
-                 ratio=None, samples=0, status='unavailable')
-    if not observations:
-        return empty
-    observations.sort(key=lambda item: item[0])
-    at, latest = observations[-1]
-    result = {**empty, 'at': latest['data_at'],
-              **{key: latest.get(key) for key in ('price', 'volume', 'amount')}}
+        if stamp.date().isoformat() in sset:
+            obs.append((stamp, row))
+    res = dict(at=None, price=None, volume=None, amount=None, baseline=None, ratio=None, samples=0, status='unavailable')
+    if not obs:
+        return res
+    at, latest = max(obs, key=lambda item: item[0])
+    res.update(at=latest['data_at'], **{k: latest.get(k) for k in ('price', 'volume', 'amount')})
     if latest.get('amount') is None:
-        return result
-    prior = {}
-    eligible = {day for day in sessions if day < at.date().isoformat()}
-    eligible = set(sorted(eligible)[-window_days:])
-    for stamp, row in observations:
-        if stamp.date().isoformat() not in eligible or row.get('amount') is None:
-            continue
-        same_time = datetime.combine(stamp.date(), at.timetz())
-        delta = (same_time - stamp).total_seconds()
-        if 0 <= delta <= tolerance_seconds:
-            prior[stamp.date()] = row['amount']
-    days = sorted(prior, reverse=True)
-    values = [prior[day] for day in days]
-    baseline = median(values) if values else None
-    result.update(samples=len(values), baseline=baseline, status='insufficient')
-    if len(values) >= min_samples and baseline is not None and baseline > 0:
-        ratio = latest['amount'] / baseline
-        result.update(ratio=ratio, status='surge' if ratio >= threshold else 'normal')
+        return res
+    eligible = set(sorted({d for d in sset if d < at.date().isoformat()})[-window_days:])
+    prior = {s.date().isoformat(): r['amount'] for s, r in sorted(obs, key=lambda x: x[0])
+             if s.date().isoformat() in eligible and r.get('amount') is not None
+             and 0 <= (datetime.combine(s.date(), at.timetz()) - s).total_seconds() <= tolerance_seconds}
+    vals = [prior[d] for d in sorted(prior, reverse=True)]
+    base = median(vals) if vals else None
+    res.update(samples=len(vals), baseline=base, status='insufficient')
+    if len(vals) >= min_samples and base is not None and base > 0:
+        ratio = latest['amount'] / base
+        res.update(ratio=ratio, status='surge' if ratio >= threshold else 'normal')
     if (now - at).total_seconds() > tolerance_seconds:
-        result['status'] = 'stale'
-    return result
+        res['status'] = 'stale'
+    return res
 
 
 class Radar:
     """Read data and return indicators through its own module port."""
 
-    def __init__(self, data):
+    def __init__(self, data, *, max_workers=8):
         self.data = data
-        self._last_scan = None
-        self._flow_cache = None
-        # The intraday scan hits a remote provider (Baostock) and is slow. Cache
-        # per session so opening the radar costs one fetch per day, not one per
-        # render — this is the "scan once a day, keep only the verdict" idea.
-        self._intraday_cache = {}
-        # VIX is a public daily series; one fetch per process day is enough.
-        self._vix_cache = None
+        self.macro = MacroRadar(data)
+        self._last_scan = self._flow_cache = self._vix_cache = None
+        self._intraday_cache, self._wm_cache = {}, {}
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='radar')
 
-    def _vix(self):
-        """Market risk regime from FRED's VIXCLS, the official Cboe close.
+    def close(self):
+        if (pool := getattr(self, '_pool', None)) is not None:
+            pool.shutdown(wait=False)
 
-        VIX is context, not a fourth national-team criterion, and a stream, not
-        an asset: fetch the public series, score it in memory, cache for the
-        day, write nothing. Percentile uses `bisect` over ~250 numbers — the
-        whole point is that no 21 GB catalog is opened for a public series.
-        """
-        from bisect import bisect_right
-        from datetime import date as _date, timedelta as _delta
+    def batch(self, requests):
+        """Run multiple independent radar operations concurrently."""
+        items = list(requests)
+        if len(items) <= 1:
+            return [self.handle(op, payload) for op, payload in items]
+        if (pool := getattr(self, '_pool', None)) is None:
+            with ThreadPoolExecutor(max_workers=min(8, len(items))) as local:
+                return list(local.map(lambda item: self.handle(*item), items))
+        return [f.result() for f in [pool.submit(self.handle, op, payload) for op, payload in items]]
 
-        today = datetime.now(ZoneInfo('Asia/Shanghai')).date()
-        if self._vix_cache is not None and self._vix_cache[0] == today:
-            return self._vix_cache[1]
-        unavailable = {'state': 'unavailable', 'as_of': None, 'watermark': None,
-                       'level': None, 'pct': None, 'change': None, 'regime': '未知',
-                       'days': [], 'available': False}
-        try:
-            from collect.methods import FredSeries
-            packet = FredSeries({}).collect({
-                'codes': ['fred.vixcls'],
-                'start': (today - _delta(days=400)).isoformat(),
-                'end': today.isoformat(), 'fields': ['close']})
-        except Exception:
-            self._vix_cache = (today, unavailable)
-            return unavailable
-        points = [(row['date'], float(row['close'])) for row in packet['records']]
-        points.sort()
-        if not points:
-            self._vix_cache = (today, unavailable)
-            return unavailable
-        closes = [value for _, value in points]
-        # A trailing year of observations is the reference distribution; the
-        # current level's rank in it is comparable across volatility regimes.
-        year = closes[-250:]
-        ranked = sorted(year)
-        pct = bisect_right(ranked, closes[-1]) / len(ranked)
-        change = closes[-1] - closes[-2] if len(closes) > 1 else None
-        if pct >= 0.90 or closes[-1] >= 30:
-            regime = '高波动'
-        elif pct <= 0.20:
-            regime = '低波动'
-        else:
-            regime = '常态'
-        # Only the recent tail is carried to the UI; the rest of the series is
-        # discarded after scoring.
-        tail = [{'date': day, 'close': value,
-                 'pct': bisect_right(ranked, value) / len(ranked)}
-                for day, value in points[-40:]]
-        result = {'state': 'signal' if regime == '高波动' else 'clear',
-                  'as_of': points[-1][0], 'watermark': points[-1][0],
-                  'level': closes[-1], 'pct': pct, 'change': change,
-                  'regime': regime, 'days': tail, 'available': True}
-        self._vix_cache = (today, result)
+    def _vix(self, *, force=False):
+        """VIX regime via shared MacroRadar (Cboe primary + FRED fallback, bitemporal cache)."""
+        now_utc = datetime.now(timezone.utc)
+        now_ts = now_utc.timestamp()
+        expected_as_of, next_settle = _ny_vix_window(now_utc)
+        cached = getattr(self, '_vix_cache', None)
+        if not force and cached is not None and isinstance(cached[0], (int, float)) and now_ts < cached[0]:
+            return cached[1]
+        m = self.macro.vix_metric(now_utc=now_utc)
+        checked_at = now_utc.astimezone(_SHANGHAI).isoformat(timespec='seconds')
+        result = dict(state=m['state'], as_of=m['as_of'], watermark=m['as_of'], expected_as_of=expected_as_of,
+                      source=m['source'], lagging=m['lagging'], checked_at=checked_at, level=m['level'],
+                      pct=m['pct'], change=m['change'], regime=m['regime'], days=m['days'], available=m['available'])
+        expires = (now_ts + _FAIL_TTL) if not m['available'] else (now_ts + _LAG_TTL if m['lagging'] else next_settle)
+        self._vix_cache = (expires, result)
         return result
 
-    def _reference(self, source_id):
-        sources = {source['id']: source for source in self.data.registry()['sources']}
-        source = sources.get(source_id)
+    def _ref(self, source_id, role='records'):
+        source = next((s for s in self.data.registry()['sources'] if s['id'] == source_id), None)
         if source is None:
             return None
         try:
-            reference = self.data.source(source.get('storage_id', source['id']), 'records')
-        except DataError as error:
-            if error.code != 'missing':
-                raise
-            return None
-        return reference
-
-    def _rows(self, source_id):
-        reference = self._reference(source_id)
-        return self.data.table(reference).to_pylist() if reference else []
-
-    def _quotes(self, rule, codes, start, sessions, now):
-        reference = self._reference(rule['source'])
-        if reference is None:
-            return []
-        if not reference.startswith('lake:'):
-            raise ValueError('radar quotes require a standard table')
-        table = '"' + reference[5:].replace('"', '""') + '"'
-        marks = ','.join('?' for _ in codes)
-        days = ','.join('?' for _ in sessions)
-        sql = f'''WITH observed AS (
-            SELECT *, timezone(?, cast(data_at AS TIMESTAMPTZ)) AS local_at
-            FROM {table} WHERE code IN ({marks}) AND data_at >= ?
-            AND cast(data_at AS TIMESTAMPTZ) <= cast(? AS TIMESTAMPTZ)),
-        observations AS (
-            SELECT * FROM observed WHERE cast(local_at AS DATE) IN ({days})),
-        clocks AS (
-            SELECT *, date_diff('second', date_trunc('day', local_at), local_at) AS clock
-            FROM observations),
-        latest AS (
-            SELECT code, arg_max(clock, cast(data_at AS TIMESTAMPTZ)) AS clock,
-                   max(cast(local_at AS DATE)) AS day
-            FROM clocks GROUP BY code),
-        comparable AS (
-            SELECT o.*, row_number() OVER (
-                PARTITION BY o.code, cast(o.local_at AS DATE)
-                ORDER BY cast(o.data_at AS TIMESTAMPTZ) DESC) AS position
-            FROM clocks o JOIN latest l ON o.code = l.code
-            WHERE l.clock - o.clock BETWEEN 0 AND ?
-              AND (cast(o.local_at AS DATE) = l.day OR o.amount IS NOT NULL))
-        SELECT code, data_at, price, volume, amount FROM comparable WHERE position = 1'''
-        return self.data.scan(SQLQuery(sql, (rule['timezone'], *codes, start, now.isoformat(), *sessions,
-                                            rule['tolerance_seconds']))).table.to_pylist()
-
-    def _daily_reference(self, source_id='etf_daily'):
-        """Standard bar table behind the registered daily ETF source."""
-        sources = {source['id']: source for source in self.data.registry()['sources']}
-        source = sources.get(source_id)
-        if source is None:
-            return None
-        try:
-            return self.data.source(source.get('storage_id', source['id']), 'bars')
+            ref = self.data.source(source.get('storage_id', source['id']), role)
         except DataError as error:
             if error.code == 'missing':
                 return None
             raise
+        if not ref.startswith('lake:'):
+            raise ValueError('radar requires standard tables')
+        return _qi(ref[5:])
 
-    def _flow(self, *, day='', q='', limit=100, min_ratio=None, min_amount=None,
-              min_breadth=None):
-        """Daily broad-based ETF buying, detected by cross-sectional breadth.
+    def _wm(self, table, col):
+        t = self.data.scan(SQLQuery(f'SELECT max({col}) AS wm, count(*) AS n FROM {table}', ())).table
+        return (_iso(t.column('wm')[0].as_py()), int(t.column('n')[0].as_py())) if t.num_rows else (None, 0)
 
-        A single fund tripling its own baseline is not a national-team signal:
-        sustained buying lifts that baseline until a record turnover registers
-        as only 1.7x, while a thinly traded fund spikes 12x on noise. The state
-        buys a basket, so the signal is how many core funds surge *together* on
-        one day. A day qualifies when at least `min_breadth` watched funds clear
-        both an absolute turnover floor and a soft multiple of their own twenty
-        session median. Only funds on qualifying days are returned.
-        """
-        rule = next((r for r in self.data.registry().get('radars', [])
-                     if r.get('id') == 'national_team'), {})
-        if min_ratio is None:
-            min_ratio = rule.get('min_ratio', 3)
-        if min_amount is None:
-            min_amount = rule.get('min_amount', 1e8)
-        if min_breadth is None:
-            min_breadth = rule.get('min_breadth', 1)
-        if type(limit) is not int or not 1 <= limit <= 500:
-            raise ValueError('radar flow limit must be between 1 and 500')
-        if not isinstance(min_ratio, (int, float)) or isinstance(min_ratio, bool) \
-                or not isfinite(min_ratio) or min_ratio <= 1:
-            raise ValueError('radar flow ratio must be greater than 1')
-        if not isinstance(min_amount, (int, float)) or isinstance(min_amount, bool) \
-                or not isfinite(min_amount) or min_amount < 0:
-            raise ValueError('radar flow amount floor must be non-negative')
-        if type(min_breadth) is not int or min_breadth < 1:
-            raise ValueError('radar flow breadth must be a positive integer')
-        if not isinstance(day, str) or not isinstance(q, str):
-            raise ValueError('radar flow filters must be text')
-        empty = {'as_of': None, 'watermark': None, 'state': 'unavailable',
-                 'items': [], 'available': False,
-                 'limit': limit, 'min_ratio': min_ratio, 'min_amount': min_amount,
-                 'min_breadth': min_breadth}
-        bars = self._daily_reference()
-        catalogue = self._reference('etf_catalogue')
-        if bars is None or catalogue is None:
-            return empty
-        if not bars.startswith('lake:') or not catalogue.startswith('lake:'):
-            raise ValueError('radar flow requires standard tables')
-        bar_table = '"' + bars[5:].replace('"', '""') + '"'
-        cat_table = '"' + catalogue[5:].replace('"', '""') + '"'
-        # A national-team signal is only meaningful for the broad-based ETFs
-        # the state actually buys. Without a configured watchlist the radar
-        # falls back to every tracked fund (keeps older deployments working).
-        watchlist = rule.get('codes')
-        if watchlist is not None and (not isinstance(watchlist, list) or not watchlist
-                                      or not all(isinstance(code, str) and code for code in watchlist)):
+    def _daily_ctx(self, kind, *, min_ratio, min_amount, min_breadth):
+        rule = next((r for r in self.data.registry().get('radars', []) if r.get('id') == 'national_team'), {})
+        mr, ma, mb = (rule.get(k, d) if v is None else v for k, d, v in (
+            ('min_ratio', 3, min_ratio), ('min_amount', 1e8, min_amount), ('min_breadth', 1, min_breadth)))
+        _num(mr, f'radar {kind} ratio must be greater than 1', gt=1)
+        _num(ma, f'radar {kind} amount floor must be non-negative', ge=0)
+        if type(mb) is not int or mb < 1:
+            raise ValueError(f'radar {kind} breadth must be a positive integer')
+        wl = rule.get('codes')
+        if wl is not None and (not isinstance(wl, list) or not wl or not all(isinstance(c, str) and c for c in wl)):
             raise ValueError('national team radar watchlist must be non-empty code list')
-        # Watermark is how far the data actually reaches — the answer to "has
-        # the radar scanned up to today, or only up to the last signal?". It is
-        # independent of any signal: a quiet day still advances the watermark.
-        # Without it, an empty result cannot tell "scanned, nothing found" from
-        # "never scanned" (the known / absent / unknown distinction).
-        water_sql = f'SELECT max(cast(date AS DATE)) AS day FROM {bar_table} WHERE amount IS NOT NULL'
-        water_values = []
-        if watchlist is not None:
-            marks = ','.join('?' for _ in watchlist)
-            water_sql += f' AND code IN ({marks})'
-            water_values.extend(watchlist)
-        water = self.data.scan(SQLQuery(water_sql, tuple(water_values))).table.to_pylist()
-        raw_day = water[0]['day'] if water else None
-        watermark = raw_day.isoformat() if hasattr(raw_day, 'isoformat') else (
-            str(raw_day) if raw_day is not None else None)
-        # The watchlist and day filter define the cross-section used to score
-        # each day; a name query only narrows display, never the breadth count.
-        scope = []
-        scope_values = []
-        if watchlist is not None:
-            marks = ','.join('?' for _ in watchlist)
-            scope.append(f'code IN ({marks})')
-            scope_values.extend(watchlist)
-        if day:
-            scope.append('d = cast(? AS DATE)')
-            scope_values.append(day)
-        scope_clause = ' AND ' + ' AND '.join(scope) if scope else ''
-        name_clause = ''
-        name_values = []
-        if q:
-            needle = '%' + q.strip().casefold() + '%'
-            name_clause = ' AND (f.code ILIKE ? OR f.code_name ILIKE ?)'
-            name_values.extend((needle, needle))
-        sql = f'''WITH bars AS (
-                SELECT code, cast(date AS DATE) AS d, amount
-                FROM {bar_table} WHERE amount IS NOT NULL),
-            scored AS (
-                SELECT code, d, amount,
-                    median(amount) OVER (PARTITION BY code ORDER BY d
-                        ROWS BETWEEN 21 PRECEDING AND 2 PRECEDING) AS baseline,
-                    count(amount) OVER (PARTITION BY code ORDER BY d
-                        ROWS BETWEEN 21 PRECEDING AND 2 PRECEDING) AS samples
-                FROM bars),
-            named AS (
-                SELECT s.*, c.code_name FROM scored s
-                LEFT JOIN {cat_table} c ON c.code = s.code),
-            scoped AS (
-                SELECT * FROM named WHERE samples >= 5 AND baseline > 0{scope_clause}),
-            flagged AS (
-                SELECT *, CASE WHEN amount >= ? AND amount >= baseline * ?
-                    THEN 1 ELSE 0 END AS active FROM scoped),
-            breadth AS (
-                SELECT d, SUM(active) AS active_count FROM flagged GROUP BY d)
-            SELECT f.code, f.code_name, f.d, f.amount, f.baseline, f.samples,
-                f.amount / f.baseline AS ratio, b.active_count AS active_count
-            FROM flagged f JOIN breadth b ON f.d = b.d
-            WHERE f.active = 1 AND b.active_count >= ?{name_clause}
-            ORDER BY f.d DESC, f.amount DESC LIMIT ?'''
-        # Order: scope (watchlist/day), amount floor, soft ratio, breadth,
-        # optional name query, row limit.
-        rows = self.data.scan(SQLQuery(sql, (
-            *scope_values, min_amount, min_ratio, min_breadth, *name_values, limit,
-        ))).table.to_pylist()
-        items = [{
-            'date': row['d'].isoformat() if hasattr(row['d'], 'isoformat') else str(row['d']),
-            'code': row['code'], 'name': row['code_name'] or row['code'],
-            'amount': float(row['amount']), 'baseline': float(row['baseline']),
-            'ratio': float(row['ratio']), 'samples': int(row['samples']),
-            'active_count': int(row['active_count']),
-        } for row in rows]
-        # Three evidence states, never collapsed into one "as_of":
-        #   signal    -> checked, something was found
-        #   clear     -> checked through `watermark`, nothing qualified
-        #   unavailable -> no data to check at all (watermark is None)
-        # "clear" is the answer to "why is it still on the 27th?": it was
-        # scanned past the 27th; no new basket surged after that date.
-        if watermark is None:
-            state = 'unavailable'
-        elif items:
-            state = 'signal'
-        else:
-            state = 'clear'
-        return {'as_of': items[0]['date'] if items else None, 'watermark': watermark,
-                'state': state, 'items': items, 'available': True,
-                'limit': limit, 'min_ratio': min_ratio,
-                'min_amount': min_amount, 'min_breadth': min_breadth}
+        return self._ref('etf_daily', 'bars'), self._ref('etf_catalogue'), list(wl or ()), mr, ma, mb
+
+    def _query_daily(self, bar_tbl, cat_tbl, codes, mr, ma, *, trim_days=None, day='', extra_sql='', extra_params=()):
+        cc = f" AND code IN ({','.join('?' for _ in codes)})" if codes else ''
+        trim = (', recent AS (SELECT DISTINCT d FROM bars ORDER BY d DESC LIMIT ?)'
+                ', cutoff AS (SELECT DISTINCT d FROM bars ORDER BY d DESC LIMIT ?)'
+                ', trimmed AS (SELECT b.* FROM bars b WHERE b.d >= (SELECT min(d) FROM cutoff))') if trim_days is not None else ''
+        hist = ', list(amount) OVER (PARTITION BY code ORDER BY d ROWS BETWEEN 250 PRECEDING AND 1 PRECEDING) AS history' if trim_days is not None else ''
+        pct = ("CASE WHEN s.history IS NULL OR list_count(s.history)=0 THEN NULL"
+               " ELSE list_count(list_filter(s.history, x -> x <= s.amount))*1.0/list_count(s.history) END AS year_pct,") if trim_days is not None else ''
+        sql = (f"WITH bars AS (SELECT code, cast(date AS DATE) AS d, amount FROM {bar_tbl} WHERE amount IS NOT NULL{cc}),"
+               f" wm AS (SELECT max(d) AS watermark FROM bars){trim},"
+               f" scored AS (SELECT code, d, amount, median(amount) OVER w AS baseline, count(amount) OVER w AS samples{hist}"
+               f" FROM {'trimmed' if trim_days is not None else 'bars'}"
+               f" WINDOW w AS (PARTITION BY code ORDER BY d ROWS BETWEEN 21 PRECEDING AND 2 PRECEDING)),"
+               f" flagged AS (SELECT s.code, c.code_name, s.d, s.amount, s.baseline, s.samples, s.amount/s.baseline AS ratio, {pct}"
+               f" CASE WHEN s.amount >= ? AND s.amount >= s.baseline * ? THEN 1 ELSE 0 END AS active"
+               f" FROM scored s{' JOIN recent r ON r.d = s.d' if trim_days is not None else ''} LEFT JOIN {cat_tbl} c ON c.code = s.code"
+               f" WHERE s.samples >= 5 AND s.baseline > 0{' AND s.d = cast(? AS DATE)' if day else ''}),"
+               f" by_day AS (SELECT d, count(*) AS scored, sum(active) AS active_count,"
+               f" sum(CASE WHEN active=1 THEN amount ELSE 0 END) AS total_amount FROM flagged GROUP BY d) {extra_sql}")
+        params = (*codes, *((trim_days, trim_days + 251) if trim_days is not None else ()), ma, mr, *([day] if day else ()), *extra_params)
+        return self.data.scan(SQLQuery(sql, params)).table.to_pylist()
+
+    def _flow(self, *, day='', q='', limit=100, min_ratio=None, min_amount=None, min_breadth=None):
+        """Daily broad-based ETF buying, detected by cross-sectional breadth."""
+        if type(limit) is not int or not 1 <= limit <= 500 or not isinstance(day, str) or not isinstance(q, str):
+            raise ValueError('radar flow parameters are invalid')
+        bar_tbl, cat_tbl, codes, mr, ma, mb = self._daily_ctx('flow', min_ratio=min_ratio, min_amount=min_amount, min_breadth=min_breadth)
+        empty = dict(as_of=None, watermark=None, state='unavailable', items=[], available=False, limit=limit, min_ratio=mr, min_amount=ma, min_breadth=mb)
+        if bar_tbl is None or cat_tbl is None:
+            return empty
+        cache, ck = getattr(self, '_wm_cache', {}), ('flow', self._wm(bar_tbl, 'date'), tuple(codes), day, q, limit, mr, ma, mb)
+        if ck in cache:
+            return cache[ck]
+        nc, needle = (' AND (f.code ILIKE ? OR f.code_name ILIKE ?)', ['%' + q.strip().casefold() + '%'] * 2) if q else ('', [])
+        tail = (f"SELECT wm.watermark, h.* FROM wm LEFT JOIN (SELECT f.code, f.code_name, f.d, f.amount, f.baseline,"
+                f" f.samples, f.ratio, b.active_count FROM flagged f JOIN by_day b ON f.d = b.d"
+                f" WHERE f.active = 1 AND b.active_count >= ?{nc} ORDER BY f.d DESC, f.amount DESC LIMIT ?) h ON TRUE")
+        rows = self._query_daily(bar_tbl, cat_tbl, codes, mr, ma, day=day, extra_sql=tail, extra_params=(mb, *needle, limit))
+        wm = _iso(rows[0]['watermark']) if rows else None
+        items = [{'date': _iso(r['d']), 'code': r['code'], 'name': r['code_name'] or r['code'], 'amount': float(r['amount']),
+                  'baseline': float(r['baseline']), 'ratio': float(r['ratio']), 'samples': int(r['samples']),
+                  'active_count': int(r['active_count'])} for r in rows if r['code'] is not None]
+        res = {**empty, 'as_of': items[0]['date'] if items else None, 'watermark': wm, 'items': items,
+               'available': True, 'state': 'unavailable' if wm is None else ('signal' if items else 'clear')}
+        cache[ck] = res
+        return res
 
     def _flow_summary(self):
-        """Compact reading for the console card, cached at human speed."""
         now = monotonic()
         if self._flow_cache is not None and now - self._flow_cache[0] < 60:
             return self._flow_cache[1]
         try:
-            flow = self._flow(limit=500)
+            flow = self._flow(limit=50)
             items = flow['items']
-            day = items[0]['date'] if items else None
-            top = items[0] if items else None
-            summary = {
-                'error': None, 'day': day, 'watermark': flow['watermark'],
-                'state': flow['state'],
-                'count': sum(item['date'] == day for item in items) if day else 0,
-                'amount': sum(item['amount'] for item in items if item['date'] == day) if day else 0,
-                'top': None if top is None else {
-                    'code': top['code'], 'name': top['name'], 'ratio': top['ratio'],
-                },
-            }
+            day, top = (items[0]['date'], items[0]) if items else (None, None)
+            summary = dict(error=None, day=day, watermark=flow['watermark'], state=flow['state'],
+                           count=sum(i['date'] == day for i in items) if day else 0,
+                           amount=sum(i['amount'] for i in items if i['date'] == day) if day else 0,
+                           top=None if top is None else {k: top[k] for k in ('code', 'name', 'ratio')})
         except Exception as error:
-            summary = {'error': str(error)[:200], 'day': None, 'watermark': None,
-                       'state': 'unavailable', 'count': 0, 'amount': 0, 'top': None}
+            summary = dict(error=str(error)[:200], day=None, watermark=None, state='unavailable', count=0, amount=0, top=None)
         self._flow_cache = (now, summary)
         return summary
 
     def _intraday(self, *, day='', codes=None):
-        """Scan one session's 5-minute bars for a concentrated buying burst.
-
-        This is a derived signal: Baostock serves historical minute bars on
-        demand, so nothing is stored locally and the 21 GB catalog is never
-        opened. Each ETF is scored before the next is fetched (O(one day) memory)
-        and only the verdict survives. Results are cached per day.
-        """
-        from datetime import date as _date, timedelta as _delta
+        """Scan one session's 5-minute bars for a concentrated buying burst."""
+        from collect.intraday import WATCHLIST, analyse
         from collect.methods import BaostockDaily
-        from collect.intraday import analyse, WATCHLIST
 
         if not isinstance(day, str):
             raise ValueError('radar intraday day must be a date string')
+        now_cn = datetime.now(_SHANGHAI)
         if not day:
-            today = datetime.now(ZoneInfo('Asia/Shanghai')).date()
-            while today.weekday() >= 5:
-                today -= _delta(days=1)
-            day = today.isoformat()
+            d = now_cn.date()
+            while d.weekday() >= 5:
+                d -= timedelta(days=1)
+            day = d.isoformat()
         try:
-            _date.fromisoformat(day)
+            target_date = date.fromisoformat(day)
         except ValueError as error:
             raise ValueError('radar intraday day must be ISO YYYY-MM-DD') from error
-        cached = self._intraday_cache.get(day)
-        if cached is not None:
-            return cached
-
-        # The daily verdict already names the funds that surged; the drill-down
-        # only needs their minute bars, not a second full basket scan. This is
-        # the difference between 12 provider calls and usually 5–8.
         basket = list(WATCHLIST)
+        codes = basket if codes is None else list(codes) if isinstance(codes, list) and codes and all(c in basket for c in codes) else None
         if codes is None:
-            codes = basket
-        elif not isinstance(codes, list) or not codes \
-                or any(code not in basket for code in codes):
             raise ValueError('radar intraday codes must be a subset of the watchlist')
-        codes = list(codes)
-        handler = BaostockDaily({'params': {'interval': 0.05, 'retries': 1}})
-        request = {'codes': codes, 'start': day, 'end': day,
-                   'frequency': '5', 'adjustflag': '3',
-                   'fields': ['date', 'time', 'code', 'close', 'volume', 'amount']}
+        cache, key, now_m = getattr(self, '_intraday_cache', {}), (day, tuple(codes)), monotonic()
+        if key in cache:
+            expires, verdict = cache[key] if isinstance(cache[key], tuple) else (None, cache[key])
+            if expires is None or now_m < expires:
+                return verdict
         try:
-            packet = handler.collect(request)
+            pkt = BaostockDaily({'params': {'interval': 0.05, 'retries': 1}}).collect({
+                'codes': codes, 'start': day, 'end': day, 'frequency': '5', 'adjustflag': '3',
+                'fields': ['date', 'time', 'code', 'close', 'volume', 'amount']})
         except Exception as error:
-            return {'date': day, 'signal': False, 'as_of': None,
-                    'watermark': day, 'state': 'unavailable', 'items': [],
-                    'available': True, 'burst_count': 0, 'scored_count': 0,
-                    'min_breadth': 5, 'error': str(error)[:160]}
+            return dict(date=day, signal=False, as_of=None, watermark=day, state='unavailable', items=[],
+                        available=True, burst_count=0, scored_count=0, min_breadth=5, error=str(error)[:160])
         by_code = {}
-        for row in packet['records']:
+        for row in pkt['records']:
             if row.get('amount') is not None:
                 by_code.setdefault(row['code'], []).append(row)
         items = []
         for code in codes:
             rows = by_code.get(code, [])
-            if len(rows) < 40:
+            if len(rows) < 40 or not (r := analyse([float(x['amount']) for x in rows]))['burst']:
                 continue
-            result = analyse([float(r['amount']) for r in rows])
-            if result['burst']:
-                start = result['residual_window_start']
-                ordered = sorted(rows, key=lambda row: row['time'])
-                position = {row['time']: index for index, row in enumerate(ordered)}
-                items.append({
-                    'date': day, 'code': code, 'name': code,
-                    'at': rows[start]['time'],
-                    'amount': result['total_amount'],
-                    'ratio': 1 + result['residual_window_share'],
-                    'baseline': None, 'samples': len(rows),
-                    'residual_share': result['residual_window_share'],
-                    'status': 'surge',
-                    # The burst verdict is only a summary. Carry the underlying
-                    # 5-minute line so the reader can see where the buying
-                    # actually landed instead of trusting a single number.
-                    'series': [{'at': row['time'], 'amount': float(row['amount']),
-                                'close': float(row['close']) if row.get('close') is not None else None}
-                               for row in ordered],
-                    'window': [position[rows[start]['time']],
-                               position[rows[start]['time']] + result['window_buckets']],
-                })
-        items.sort(key=lambda item: item['residual_share'], reverse=True)
-        scored = sum(1 for code in codes if len(by_code.get(code, [])) >= 40)
-        verdict = {
-            'date': day, 'signal': len(items) >= 5,
-            'as_of': day if items else None,
-            'watermark': day,
-            'state': 'signal' if len(items) >= 5 else ('clear' if scored else 'unavailable'),
-            'items': items, 'available': True,
-            'burst_count': len(items), 'scored_count': scored,
-            'min_breadth': 5,
-        }
-        self._intraday_cache[day] = verdict
+            ordered = sorted(rows, key=lambda x: x['time'])
+            s_pos = {x['time']: i for i, x in enumerate(ordered)}[rows[r['residual_window_start']]['time']]
+            items.append(dict(date=day, code=code, name=code, at=rows[r['residual_window_start']]['time'],
+                              amount=r['total_amount'], ratio=1 + r['residual_window_share'], baseline=None, samples=len(rows),
+                              residual_share=r['residual_window_share'], status='surge', window=[s_pos, s_pos + r['window_buckets']],
+                              series=[{'at': x['time'], 'amount': float(x['amount']),
+                                       'close': float(x['close']) if x.get('close') is not None else None} for x in ordered]))
+        items.sort(key=lambda x: x['residual_share'], reverse=True)
+        scored = sum(len(by_code.get(c, [])) >= 40 for c in codes)
+        verdict = dict(date=day, signal=len(items) >= 5, as_of=day if items else None, watermark=day,
+                       state='signal' if len(items) >= 5 else ('clear' if scored else 'unavailable'),
+                       items=items, available=True, burst_count=len(items), scored_count=scored, min_breadth=5)
+        cache[key] = (None if (scored > 0 and (target_date < now_cn.date() or now_cn.time() >= time(15, 5))) else now_m + _FAIL_TTL, verdict)
         return verdict
 
     def _daily(self, *, days=40, min_ratio=None, min_amount=None, min_breadth=None):
-        """One verdict per day: did a basket surge, why, and where it ranked.
-
-        This is the L3 conclusion layer. The three variables (daily breadth,
-        live quotes, 5-minute concentration) stay separate operations as
-        evidence; this method collapses the daily one into a single timeline so
-        a reader never has to stitch three tabs together. The trailing-year
-        percentile is computed by DuckDB's own list window, not a Python loop.
-        """
-        rule = next((r for r in self.data.registry().get('radars', [])
-                     if r.get('id') == 'national_team'), {})
-        if min_ratio is None:
-            min_ratio = rule.get('min_ratio', 3)
-        if min_amount is None:
-            min_amount = rule.get('min_amount', 1e8)
-        if min_breadth is None:
-            min_breadth = rule.get('min_breadth', 1)
+        """One verdict per day: did a basket surge, why, and where it ranked."""
         if type(days) is not int or not 1 <= days <= 120:
             raise ValueError('radar daily days must be between 1 and 120')
-        if not isinstance(min_ratio, (int, float)) or isinstance(min_ratio, bool) \
-                or not isfinite(min_ratio) or min_ratio <= 1:
-            raise ValueError('radar daily ratio must be greater than 1')
-        if not isinstance(min_amount, (int, float)) or isinstance(min_amount, bool) \
-                or not isfinite(min_amount) or min_amount < 0:
-            raise ValueError('radar daily amount floor must be non-negative')
-        if type(min_breadth) is not int or min_breadth < 1:
-            raise ValueError('radar daily breadth must be a positive integer')
-        empty = {'state': 'unavailable', 'watermark': None, 'as_of': None,
-                 'days': [], 'available': False, 'min_breadth': min_breadth}
-        bars = self._daily_reference()
-        catalogue = self._reference('etf_catalogue')
-        if bars is None or catalogue is None:
+        bar_tbl, cat_tbl, codes, mr, ma, mb = self._daily_ctx('daily', min_ratio=min_ratio, min_amount=min_amount, min_breadth=min_breadth)
+        empty = dict(state='unavailable', watermark=None, as_of=None, days=[], available=False, min_breadth=mb)
+        if bar_tbl is None or cat_tbl is None:
             return empty
-        if not bars.startswith('lake:') or not catalogue.startswith('lake:'):
-            raise ValueError('radar daily requires standard tables')
-        bar_table = '"' + bars[5:].replace('"', '""') + '"'
-        cat_table = '"' + catalogue[5:].replace('"', '""') + '"'
-        watchlist = rule.get('codes')
-        if watchlist is not None and (not isinstance(watchlist, list) or not watchlist
-                                      or not all(isinstance(code, str) and code for code in watchlist)):
-            raise ValueError('national team radar watchlist must be non-empty code list')
-        codes = list(watchlist) if watchlist is not None else []
-        marks = ','.join('?' for _ in codes)
-        code_clause = f' AND code IN ({marks})' if codes else ''
-        water_sql = f'SELECT max(cast(date AS DATE)) AS day FROM {bar_table} WHERE amount IS NOT NULL{code_clause}'
-        water = self.data.scan(SQLQuery(water_sql, tuple(codes))).table.to_pylist()
-        raw_day = water[0]['day'] if water else None
-        watermark = raw_day.isoformat() if hasattr(raw_day, 'isoformat') else (
-            str(raw_day) if raw_day is not None else None)
-        if watermark is None:
+        cache, ck = getattr(self, '_wm_cache', {}), ('daily', self._wm(bar_tbl, 'date'), tuple(codes), days, mr, ma, mb)
+        if ck in cache:
+            return cache[ck]
+        tail = ("SELECT wm.watermark, f.code, f.code_name, f.d, f.amount, f.baseline, f.ratio, f.year_pct,"
+                " f.active, b.scored, b.active_count, b.total_amount FROM wm LEFT JOIN (flagged f JOIN by_day b ON f.d = b.d) ON TRUE"
+                " ORDER BY f.d DESC, f.active DESC, f.amount DESC")
+        rows = self._query_daily(bar_tbl, cat_tbl, codes, mr, ma, trim_days=days, extra_sql=tail)
+        wm = _iso(rows[0]['watermark']) if rows else None
+        if wm is None:
             return empty
-        # `history` holds the prior 250 sessions of this fund's own turnover.
-        # `list_count(list_filter(...)) / list_count(history)` is the fraction
-        # of that year a day did not exceed — DuckDB does the work in-engine.
-        sql = f'''WITH bars AS (
-                SELECT code, cast(date AS DATE) AS d, amount
-                FROM {bar_table} WHERE amount IS NOT NULL{code_clause}),
-            scored AS (
-                SELECT code, d, amount,
-                    median(amount) OVER (PARTITION BY code ORDER BY d
-                        ROWS BETWEEN 21 PRECEDING AND 2 PRECEDING) AS baseline,
-                    count(amount) OVER (PARTITION BY code ORDER BY d
-                        ROWS BETWEEN 21 PRECEDING AND 2 PRECEDING) AS samples,
-                    list(amount) OVER (PARTITION BY code ORDER BY d
-                        ROWS BETWEEN 250 PRECEDING AND 1 PRECEDING) AS history
-                FROM bars),
-            ranked AS (
-                SELECT *, CASE WHEN history IS NULL OR list_count(history) = 0 THEN NULL
-                    ELSE list_count(list_filter(history, x -> x <= amount)) * 1.0
-                        / list_count(history) END AS year_pct
-                FROM scored),
-            named AS (
-                SELECT r.*, c.code_name FROM ranked r
-                LEFT JOIN {cat_table} c ON c.code = r.code),
-            eligible AS (
-                SELECT * FROM named WHERE samples >= 5 AND baseline > 0),
-            flagged AS (
-                SELECT *, CASE WHEN amount >= ? AND amount >= baseline * ?
-                    THEN 1 ELSE 0 END AS active, amount / baseline AS ratio
-                FROM eligible),
-            recent AS (
-                SELECT DISTINCT d FROM bars ORDER BY d DESC LIMIT ?),
-            by_day AS (
-                SELECT d, count(*) AS scored, sum(active) AS active_count,
-                    sum(CASE WHEN active = 1 THEN amount ELSE 0 END) AS total_amount
-                FROM flagged GROUP BY d)
-            SELECT f.code, f.code_name, f.d, f.amount, f.baseline, f.ratio,
-                f.year_pct, f.active, b.scored, b.active_count, b.total_amount
-            FROM flagged f JOIN by_day b ON f.d = b.d JOIN recent r ON r.d = f.d
-            ORDER BY f.d DESC, f.active DESC, f.amount DESC'''
-        rows = self.data.scan(SQLQuery(sql, (*codes, min_amount, min_ratio, days))).table.to_pylist()
         grouped = {}
-        for row in rows:
-            day = row['d'].isoformat() if hasattr(row['d'], 'isoformat') else str(row['d'])
-            entry = grouped.setdefault(day, {
-                'date': day, 'verdict': 'clear', 'reason': '', 'funds': [],
-                'active_count': int(row['active_count']), 'scored': int(row['scored']),
-                'total_amount': float(row['total_amount']),
-            })
-            if entry['active_count'] >= min_breadth:
-                entry['verdict'] = 'signal'
-            entry['funds'].append({
-                'code': row['code'], 'name': row['code_name'] or row['code'],
-                'amount': float(row['amount']), 'baseline': float(row['baseline']),
-                'ratio': float(row['ratio']),
-                'year_pct': float(row['year_pct']) if row['year_pct'] is not None else None,
-                'active': bool(row['active']),
-            })
+        for r in rows:
+            if r['code'] is None:
+                continue
+            day = _iso(r['d'])
+            e = grouped.setdefault(day, dict(date=day, verdict='signal' if int(r['active_count']) >= mb else 'clear', reason='',
+                                             funds=[], active_count=int(r['active_count']), scored=int(r['scored']), total_amount=float(r['total_amount'])))
+            e['funds'].append(dict(code=r['code'], name=r['code_name'] or r['code'], amount=float(r['amount']), baseline=float(r['baseline']),
+                                   ratio=float(r['ratio']), year_pct=float(r['year_pct']) if r['year_pct'] is not None else None, active=bool(r['active'])))
         timeline = []
         for day in sorted(grouped, reverse=True):
-            entry = grouped[day]
-            funds = entry['funds']
-            active = [fund for fund in funds if fund['active']]
-            ranked = max(active, key=lambda fund: fund['ratio']) if active else (
-                max(funds, key=lambda fund: fund['amount']) if funds else None)
-            if entry['verdict'] == 'signal':
-                detail = (f"最高 {ranked['name']} {ranked['ratio']:.1f}×"
-                          if ranked else '')
-                if ranked and ranked['year_pct'] is not None:
-                    detail += f"，位于近一年 {ranked['year_pct']:.0%} 分位"
-                entry['reason'] = (f"{entry['active_count']}/{entry['scored']} 只核心宽基同步放量，"
-                                   f"合计 {entry['total_amount'] / 1e8:.1f} 亿；{detail}。"
-                                   '放量是疑点，是否集中买入需看分时证据。')
+            e = grouped[day]
+            active = [f for f in e['funds'] if f['active']]
+            top = max(active, key=lambda f: f['ratio']) if active else (max(e['funds'], key=lambda f: f['amount']) if e['funds'] else None)
+            if e['verdict'] == 'signal':
+                detail = (f"最高 {top['name']} {top['ratio']:.1f}×" if top else '') + (f"，位于近一年 {top['year_pct']:.0%} 分位" if top and top['year_pct'] is not None else '')
+                e['reason'] = f"{e['active_count']}/{e['scored']} 只核心宽基同步放量，合计 {e['total_amount'] / 1e8:.1f} 亿；{detail}。放量是疑点，是否集中买入需看分时证据。"
             else:
-                entry['reason'] = (f"{entry['active_count']}/{entry['scored']} 只达到放量阈值，"
-                                   f"未达 {min_breadth} 只同步门槛。")
-            timeline.append(entry)
-        signals = [entry['date'] for entry in timeline if entry['verdict'] == 'signal']
-        return {'state': 'signal' if signals else 'clear', 'watermark': watermark,
-                'as_of': max(signals) if signals else None, 'days': timeline,
-                'available': True, 'min_breadth': min_breadth}
+                e['reason'] = f"{e['active_count']}/{e['scored']} 只达到放量阈值，未达 {mb} 只同步门槛。"
+            timeline.append(e)
+        signals = [e['date'] for e in timeline if e['verdict'] == 'signal']
+        res = dict(state='signal' if signals else 'clear', watermark=wm, as_of=max(signals) if signals else None, days=timeline, available=True, min_breadth=mb)
+        cache[ck] = res
+        return res
 
     def handle(self, operation, value):
-        if operation == 'radar.daily':
-            fields = {'days', 'min_ratio', 'min_amount', 'min_breadth'}
-            if not isinstance(value, dict) or set(value) - fields:
-                raise ValueError('radar daily accepts days, min_ratio, min_amount and min_breadth')
-            return self._daily(
-                days=value.get('days', 40), min_ratio=value.get('min_ratio'),
-                min_amount=value.get('min_amount'), min_breadth=value.get('min_breadth'))
+        specs = {
+            'radar.daily': ({'days', 'min_ratio', 'min_amount', 'min_breadth'},
+                            lambda v: self._daily(days=v.get('days', 40), min_ratio=v.get('min_ratio'), min_amount=v.get('min_amount'), min_breadth=v.get('min_breadth'))),
+            'radar.intraday': ({'day', 'codes'}, lambda v: self._intraday(day=v.get('day', ''), codes=v.get('codes'))),
+            'radar.flow': ({'day', 'q', 'limit', 'min_ratio', 'min_amount', 'min_breadth'},
+                           lambda v: self._flow(day=v.get('day', ''), q=v.get('q', ''), limit=v.get('limit', 100),
+                                                min_ratio=v.get('min_ratio'), min_amount=v.get('min_amount'), min_breadth=v.get('min_breadth'))),
+        }
         if operation == 'radar.vix':
-            if value not in (None, {}):
-                raise ValueError('radar vix accepts no inputs')
-            return self._vix()
-        if operation == 'radar.intraday':
-            fields = {'day', 'codes'}
-            if not isinstance(value, dict) or set(value) - fields:
-                raise ValueError('radar intraday accepts day and codes')
-            return self._intraday(day=value.get('day', ''), codes=value.get('codes'))
-        if operation == 'radar.flow':
-            fields = {'day', 'q', 'limit', 'min_ratio', 'min_amount', 'min_breadth'}
-            if not isinstance(value, dict) or set(value) - fields:
-                raise ValueError('radar flow accepts day, q, limit, min_ratio, min_amount and min_breadth')
-            return self._flow(
-                day=value.get('day', ''), q=value.get('q', ''),
-                limit=value.get('limit', 100), min_ratio=value.get('min_ratio'),
-                min_amount=value.get('min_amount'),
-                min_breadth=value.get('min_breadth'))
+            if value in (None, {}):
+                return self._vix()
+            if isinstance(value, dict) and set(value) == {'force'} and isinstance(value['force'], bool):
+                return self._vix(force=value['force'])
+            raise ValueError('radar vix accepts no inputs or a boolean force flag')
+        if operation == 'radar.board':
+            if value is None:
+                value = {}
+            if not isinstance(value, dict) or set(value) - {'id', 'force'}:
+                raise ValueError('radar board accepts optional id and force')
+            identity, force = value.get('id'), value.get('force', False)
+            if (identity is not None and not isinstance(identity, str)) or not isinstance(force, bool):
+                raise ValueError('radar board id must be text and force must be boolean')
+            return self.macro.board(identity=identity or None, force=force)
+        if operation in specs:
+            allowed, fn = specs[operation]
+            if not isinstance(value, dict) or set(value) - allowed:
+                raise ValueError(f'{operation} received invalid fields')
+            return fn(value)
         if operation != 'radar.scan':
             raise ValueError('unsupported radar operation: ' + operation)
-        if not isinstance(value, dict) or set(value) - {'q'}:
+        if not isinstance(value, dict) or set(value) - {'q'} or not isinstance(value.get('q', ''), str):
             raise ValueError('radar scan accepts a text query')
-        query = value.get('q', '')
-        if not isinstance(query, str):
-            raise ValueError('radar query must be text')
-        query = query.strip().casefold()
+        query = value.get('q', '').strip().casefold()
         if query:
             return self._scan(query)
         try:
@@ -622,98 +342,93 @@ class Radar:
         except Exception as error:
             self._last_scan = (datetime.now(timezone.utc).isoformat(), None, None, str(error)[:200])
             raise
-        counts = Counter(item['status'] for item in result['items'])
-        self._last_scan = (datetime.now(timezone.utc).isoformat(), result['as_of'], counts, None)
+        self._last_scan = (datetime.now(timezone.utc).isoformat(), result['as_of'], Counter(i['status'] for i in result['items']), None)
         return result
 
     def console(self):
         flow = self._flow_summary()
-        # Always show how far the data reaches. Without a watermark a quiet
-        # radar is indistinguishable from one that never ran — the exact
-        # "still on the 27th?" ambiguity this fixes.
         if flow['error'] is not None:
-            level, summary = 'error', '雷达数据读取失败'
-            facts = [{'label': '错误', 'value': flow['error']}]
+            level, summary, facts = 'error', '雷达数据读取失败', [{'label': '错误', 'value': flow['error']}]
         elif flow['state'] == 'unavailable':
-            level, summary = 'warn', '数据未入库，尚未扫描'
-            facts = [{'label': '扫描状态', 'value': '尚未扫描'}]
+            level, summary, facts = 'warn', '数据未入库，尚未扫描', [{'label': '扫描状态', 'value': '尚未扫描'}]
         elif flow['day'] is None:
             level, summary = 'idle', f"已扫描至 {flow['watermark']} · 无国家队信号"
-            facts = [
-                {'label': '扫描状态', 'value': '已扫描，无信号'},
-                {'label': '数据水位', 'value': flow['watermark']},
-            ]
+            facts = [{'label': '扫描状态', 'value': '已扫描，无信号'}, {'label': '数据水位', 'value': flow['watermark']}]
         else:
-            level = 'ok'
+            level, top = 'ok', flow['top']
             summary = f"{flow['day']} · {flow['count']} 只 ETF 放量（已扫描至 {flow['watermark']}）"
-            top = flow['top']
-            facts = [
-                {'label': '扫描状态', 'value': '已扫描，有信号'},
-                {'label': '数据水位', 'value': flow['watermark']},
-                {'label': '信号日期', 'value': flow['day']},
-                {'label': '放量 ETF', 'value': flow['count']},
-                {'label': '合计成交额', 'value': flow['amount']},
-                {'label': '最高放大', 'value': f"{top['name']} · {top['ratio']:.1f}×"},
-            ]
-        # A console is read once a second. The log is history, so the event
-        # needs the time of the signal, not the time somebody looked at it.
-        at = (flow['watermark'] or flow['day']) + 'T00:00:00+08:00' if (
-            flow['watermark'] or flow['day']) else (
-            self._last_scan[0] if self._last_scan else '')
-        events = [{'at': at, 'label': '国家队雷达',
-                   'detail': flow['error'] or summary, 'level': level}]
-        return [{'key': 'radar', 'label': '国家队雷达', 'level': level, 'summary': summary,
-                 'facts': facts, 'events': events, 'detail': 'radar.flow'}]
+            facts = [{'label': '扫描状态', 'value': '已扫描，有信号'}, {'label': '数据水位', 'value': flow['watermark']},
+                     {'label': '信号日期', 'value': flow['day']}, {'label': '放量 ETF', 'value': flow['count']},
+                     {'label': '合计成交额', 'value': flow['amount']}, {'label': '最高放大', 'value': f"{top['name']} · {top['ratio']:.1f}×"}]
+        at = ((flow['watermark'] or flow['day']) + 'T00:00:00+08:00' if (flow['watermark'] or flow['day'])
+              else (self._last_scan[0] if self._last_scan else ''))
+        return [{'key': 'radar', 'label': '国家队雷达', 'level': level, 'summary': summary, 'facts': facts,
+                 'events': [{'at': at, 'label': '国家队雷达', 'detail': flow['error'] or summary, 'level': level}], 'detail': 'radar.flow'}]
+
+    def _scan_rule(self, rule, query, now):
+        wd, ms, th, tol = (rule[k] for k in ('window_days', 'min_samples', 'threshold', 'tolerance_seconds'))
+        if (type(wd) is not int or wd < 1 or type(ms) is not int or not 1 <= ms <= wd or type(tol) is not int or tol < 1
+                or isinstance(th, bool) or not isinstance(th, (int, float)) or not isfinite(th) or th <= 1):
+            raise ValueError('radar baseline settings are invalid')
+        cat_tbl, quote_tbl, nc = self._ref(rule['catalogue']), self._ref(rule['source']), _qi(rule['name_field'])
+        if cat_tbl is None:
+            return None, []
+        today, cache = now.astimezone(ZoneInfo(rule['timezone'])).date().isoformat(), getattr(self, '_wm_cache', {})
+        if quote_tbl is not None:
+            wm = self._wm(quote_tbl, 'data_at')
+            stale = bool(wm[0] and (now - datetime.fromisoformat(wm[0])).total_seconds() > tol)
+            ck = ('scan', rule['id'], query, wm, today, stale)
+            if stale and ck in cache:
+                return cache[ck]
+        if self.data.scan(SQLQuery(f"SELECT 1 FROM {cat_tbl} WHERE {nc} IS NULL OR trim(cast({nc} AS VARCHAR))='' LIMIT 1", ())).table.num_rows:
+            raise ValueError('radar catalogue names must be non-empty text')
+        recent = [d for d in self.data.object(rule['calendar'])['sessions'] if d <= today][-(wd + 1):]
+        qc, qp = (f' WHERE (code ILIKE ? OR {nc} ILIKE ?)', ('%' + query + '%', '%' + query + '%')) if query else ('', ())
+        if quote_tbl is None or not recent:
+            rows = self.data.scan(SQLQuery(f'SELECT code, {nc} AS name FROM {cat_tbl}{qc} ORDER BY code', qp)).table.to_pylist()
+            return None, [dict(code=r['code'], name=r['name'], at=None, price=None, volume=None, amount=None,
+                               baseline=None, ratio=None, samples=0, status='unavailable') for r in rows]
+        start = datetime.combine(date.fromisoformat(recent[0]), time(), ZoneInfo(rule['timezone'])).astimezone(timezone.utc).isoformat()
+        sql = (f"WITH cat AS (SELECT code, {nc} AS name FROM {cat_tbl}{qc}),"
+               f" obs AS (SELECT q.code, q.data_at, cast(q.data_at AS TIMESTAMPTZ) AS ts, timezone(?, cast(q.data_at AS TIMESTAMPTZ)) AS la,"
+               f" q.price, q.volume, q.amount FROM {quote_tbl} q JOIN cat c ON c.code = q.code"
+               f" WHERE q.data_at >= ? AND cast(q.data_at AS TIMESTAMPTZ) <= cast(? AS TIMESTAMPTZ)),"
+               f" clocks AS (SELECT code, data_at, ts, cast(la AS DATE) AS day,"
+               f" date_diff('second', date_trunc('day', la), la) AS clock, price, volume, amount"
+               f" FROM obs WHERE cast(la AS DATE) IN ({','.join('?' for _ in recent)})),"
+               f" latest_ts AS (SELECT code, max(ts) AS ts FROM clocks GROUP BY code),"
+               f" latest AS (SELECT c.* FROM clocks c JOIN latest_ts lt ON c.code = lt.code AND c.ts = lt.ts),"
+               f" prior_day AS (SELECT c.code, arg_max(c.amount, c.ts) AS amount FROM clocks c JOIN latest l ON c.code = l.code"
+               f" WHERE c.day < l.day AND c.amount IS NOT NULL AND l.clock - c.clock BETWEEN 0 AND ? GROUP BY c.code, c.day),"
+               f" base AS (SELECT code, count(*) AS samples, median(amount) AS baseline FROM prior_day GROUP BY code)"
+               f" SELECT c.code, c.name, l.data_at AS at, l.price, l.volume, l.amount,"
+               f" CASE WHEN l.amount IS NULL THEN NULL ELSE b.baseline END AS baseline,"
+               f" CASE WHEN l.amount IS NULL THEN 0 ELSE coalesce(b.samples, 0) END AS samples,"
+               f" CASE WHEN l.amount IS NOT NULL AND coalesce(b.samples, 0) >= ? AND b.baseline > 0 THEN l.amount / b.baseline ELSE NULL END AS ratio,"
+               f" CASE WHEN l.data_at IS NULL OR l.amount IS NULL THEN 'unavailable'"
+               f"      WHEN date_diff('microsecond', l.ts, cast(? AS TIMESTAMPTZ)) > ? * 1000000 THEN 'stale'"
+               f"      WHEN coalesce(b.samples, 0) >= ? AND b.baseline > 0 THEN CASE WHEN l.amount / b.baseline >= ? THEN 'surge' ELSE 'normal' END"
+               f"      ELSE 'insufficient' END AS status"
+               f" FROM cat c LEFT JOIN latest l ON c.code = l.code LEFT JOIN base b ON c.code = b.code"
+               f" ORDER BY (status NOT IN ('surge', 'normal')), ratio IS NULL, -coalesce(ratio, 0), c.code")
+        rows = self.data.scan(SQLQuery(sql, (*qp, rule['timezone'], start, now.isoformat(), *recent, tol, ms, now.isoformat(), tol, ms, th))).table.to_pylist()
+        stamps = [r['at'] for r in rows if r['at']]
+        out = (max(stamps, key=datetime.fromisoformat) if stamps else None, rows)
+        if stale:
+            cache[ck] = out
+        return out
 
     def _scan(self, query):
-        now = datetime.now(timezone.utc)
-        items = []
+        now, items, stamps = datetime.now(timezone.utc), [], []
         with self.data.transaction(readonly=True):
-            rules = self.data.registry().get('radars', [])
-            # Only intraday rules carry a quotes source and baseline settings.
-            # Daily rules (e.g. national_team) are handled by radar.flow and
-            # must not be fed into the intraday scanner.
-            rules = [rule for rule in rules
-                     if all(key in rule for key in (
-                         'source', 'catalogue', 'name_field', 'calendar', 'timezone',
-                         'window_days', 'min_samples', 'threshold', 'tolerance_seconds'))]
+            rules = [r for r in self.data.registry().get('radars', []) if all(k in r for k in _SCAN_KEYS)]
             for rule in rules:
-                params = {key: rule[key] for key in (
-                    'window_days', 'min_samples', 'threshold', 'tolerance_seconds')}
-                if (type(params['window_days']) is not int or params['window_days'] < 1
-                        or type(params['min_samples']) is not int
-                        or not 1 <= params['min_samples'] <= params['window_days']
-                        or not isinstance(params['threshold'], (int, float))
-                        or not isfinite(params['threshold']) or params['threshold'] <= 1
-                        or type(params['tolerance_seconds']) is not int
-                        or params['tolerance_seconds'] < 1):
-                    raise ValueError('radar baseline settings are invalid')
-                catalogue = self._rows(rule['catalogue'])
-                if any(not isinstance(row.get(rule['name_field']), str)
-                       or not row[rule['name_field']].strip() for row in catalogue):
-                    raise ValueError('radar catalogue names must be non-empty text')
-                calendar = self.data.object(rule['calendar'])
-                today = now.astimezone(ZoneInfo(rule['timezone'])).date().isoformat()
-                sessions = [day for day in calendar['sessions'] if day <= today]
-                recent = sessions[-(params['window_days'] + 1):]
-                selected = {row['code']: row[rule['name_field']] for row in catalogue
-                            if not query or query in row['code'].casefold()
-                            or query in str(row.get(rule['name_field'], '')).casefold()}
-                grouped = defaultdict(list)
-                if selected and recent:
-                    start = datetime.combine(datetime.fromisoformat(recent[0]).date(), time(),
-                                             ZoneInfo(rule['timezone'])).astimezone(timezone.utc)
-                    rows = self._quotes(rule, tuple(selected), start.isoformat(), recent, now)
-                    for row in rows:
-                        grouped[row['code']].append(row)
-                for code, name in selected.items():
-                    result = turnover(grouped[code], now, sessions=recent,
-                                      timezone_name=rule['timezone'], **params)
-                    items.append({'code': code, 'name': name, **result})
-        items.sort(key=lambda row: (row['status'] not in ('surge', 'normal'),
-                                   row['ratio'] is None, -(row['ratio'] or 0), row['code']))
-        stamps = [row['at'] for row in items if row['at']]
-        return {'as_of': max(stamps, key=datetime.fromisoformat) if stamps else None, 'items': items,
-                'min_samples': rules[0]['min_samples'] if rules else 5,
-                'window_days': rules[0]['window_days'] if rules else 20,
-                'threshold': rules[0]['threshold'] if rules else 3}
+                as_of, rows = self._scan_rule(rule, query, now)
+                if as_of:
+                    stamps.append(as_of)
+                items.extend(rows)
+        if len(rules) > 1:
+            items.sort(key=lambda r: (r['status'] not in ('surge', 'normal'), r['ratio'] is None, -(r['ratio'] or 0), r['code']))
+        return dict(as_of=max(stamps, key=datetime.fromisoformat) if stamps else None, items=items,
+                    min_samples=rules[0]['min_samples'] if rules else 5,
+                    window_days=rules[0]['window_days'] if rules else 20, threshold=rules[0]['threshold'] if rules else 3)

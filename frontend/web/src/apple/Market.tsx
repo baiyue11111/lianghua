@@ -1,8 +1,9 @@
-import {useMemo, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 import ReactECharts from '../shared/chart';
 import {maSeries} from '@display/lib/ma-series';
 import type {KlineResp, StockItem} from '@display/lib/market';
 import type {BenchmarkSpec, BenchmarkSeries} from '@display/research/port';
+import {go} from '../app/router';
 import {useValue, useOperation} from '../interaction/model';
 import {amount, day, errorMessage, number, percent, security, text} from '../shared/format';
 import {Empty, KV, Notice, PageHead, Segmented, Sparkline} from './ui';
@@ -122,7 +123,7 @@ function SlotCard({id, spec, series, pending, failed, active, options, onSelect,
   </div>;
 }
 
-export default function Market() {
+export default function Market({initialCode}: {initialCode?: string} = {}) {
   const [kw, setKw] = useValue('apple:market', 'keyword', '');
   const [typing, setTyping] = useState(false);
   const [picked, setPicked] = useValue<StockItem | null>('apple:market', 'stock', null);
@@ -135,6 +136,23 @@ export default function Market() {
   // Picking a security clears the index and vice versa, so the pane never has
   // two candidates competing for the same heading.
   const [indexId, setIndexId] = useValue('apple:market', 'index', DEFAULT_INDEX);
+
+  // Deep-link support (#/market/sh.600984): resolve canonical StockItem via data.search
+  // (exact same source as the search box) without overwriting picked with a bare code placeholder.
+  const needsLookup = !!initialCode && (!picked || picked.代码 !== initialCode || !picked.名称 || picked.名称 === initialCode);
+  const deepLookup = useOperation<{items: StockItem[]}>(
+    'apple:market:deeplink', 'data.search', {q: initialCode ?? ''}, needsLookup,
+  );
+  useEffect(() => {
+    if (!initialCode) return;
+    const hit = (deepLookup.value?.items ?? []).find(item => item.代码 === initialCode)
+      ?? (deepLookup.value?.items ?? [])[0];
+    if (!hit) return;
+    if (picked?.代码 === hit.代码 && picked?.名称 === hit.名称 && picked?.交易所 === hit.交易所) return;
+    setPicked(hit);
+    const others = watch.filter(entry => entry.代码 !== hit.代码);
+    setWatch([hit, ...others].slice(0, 8));
+  }, [initialCode, deepLookup.value]);
 
   const slotIds = Array.from({length: SLOT_COUNT}, (_unused, index) =>
     (Array.isArray(slots) && typeof slots[index] === 'string' && slots[index]) || DEFAULT_SLOTS[index]);
@@ -158,11 +176,12 @@ export default function Market() {
     ...benchmarks.filter(item => !INDEX_ORDER.includes(item.id)),
   ];
 
-  const subjectIndex = picked ? null : (benchmarks.find(item => item.id === indexId) ?? null);
+  const resolvedStock = (initialCode && picked?.代码 === initialCode) ? picked : (!initialCode ? picked : null);
+  const subjectIndex = (initialCode || picked) ? null : (benchmarks.find(item => item.id === indexId) ?? null);
   // An index level is a point series: no adjustment, and its turnover is the
   // aggregate of the constituents, so the K-line stays on raw.
   const isLevel = !!subjectIndex && /^(sh|sz)\./.test(subjectIndex.code ?? '');
-  const activeCode = picked?.代码 ?? (isLevel ? subjectIndex!.code : '');
+  const activeCode = initialCode ?? picked?.代码 ?? (isLevel ? subjectIndex!.code : '');
   const series = useOperation<KlineResp>('apple:market:bars', 'data.bars',
     {code: activeCode, freq, adj: isLevel ? '不复权' : adj}, !!activeCode);
   // A benchmark outside the A-share dataset (Nasdaq, FX) has no bars; its
@@ -191,7 +210,7 @@ export default function Market() {
   const tone = (value: number | null) => value == null || value === 0 ? '' : value > 0 ? ' up' : ' down';
 
   const errors = firstError(catalog.error, search.error, series.error, detailLevel.error);
-  const hasSubject = !!picked || !!subjectIndex;
+  const hasSubject = !!initialCode || !!picked || !!subjectIndex;
   const chartError = firstError(search.error, series.error, detailLevel.error);
   // The window actually rendered, stated next to the change it produced.
   const windowText = isLevel
@@ -211,6 +230,7 @@ export default function Market() {
   function openIndex(id: string) {
     setPicked(null);
     setIndexId(id);
+    if (initialCode) go({name: 'market'}, true);
   }
 
   function pick(item: StockItem) {
@@ -218,15 +238,16 @@ export default function Market() {
     setKw('');
     const others = watch.filter(entry => entry.代码 !== item.代码);
     setWatch([item, ...others].slice(0, 8));
+    go({name: 'market', code: item.代码}, true);
   }
 
   const title = subjectIndex
     ? text(subjectIndex.name) ?? '指数'
-    : text(picked?.名称) ?? '证券';
+    : text(resolvedStock?.名称) ?? (initialCode ? security(initialCode) : '证券');
   const subtitle = subjectIndex
     ? [security(subjectIndex.code), text(subjectIndex.provider),
         subjectIndex.return_type === 'total' ? '全收益指数' : '价格指数'].filter(Boolean).join(' · ')
-    : [security(picked?.代码), text(picked?.交易所)].filter(Boolean).join(' · ');
+    : [security(resolvedStock?.代码 ?? initialCode), text(resolvedStock?.交易所)].filter(Boolean).join(' · ');
 
   return <>
     <PageHead eyebrow="Market" title="行情"

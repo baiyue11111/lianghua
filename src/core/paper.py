@@ -172,6 +172,11 @@ def record(root: Path, *, config: str, strategy: str, start: str, run_id: str, l
     elif document.get("config") != config:
         raise ValueError(f"paper ledger already frozen on {document.get('config')}; "
                          "freeze a new method by using a new ledger")
+    else:
+        if not document.get("paper_start"):
+            document["paper_start"] = opening
+        if initial_cash is not None and not document.get("rows"):
+            document["initial_cash"] = initial_cash
     rows = document["rows"]
     if any(row["at"] == at for row in rows):
         if plan is not None:
@@ -231,7 +236,8 @@ def append_close(root, row, plan):
     from_session = (isinstance(session, dict) and session.get("at") == row["at"]
                     and session.get("executed_plan") == plan)
     from_plan = document.get("plan") == plan
-    if ((not from_plan and not from_session) or plan["next_session"] != row["at"]
+    from_hold = bool(plan.get("hold_only") and not document.get("plan") and not session)
+    if ((not from_plan and not from_session and not from_hold) or plan["next_session"] != row["at"]
             or document["rows"][-1]["at"] != plan["as_of"]):
         raise ValueError("close differs from the saved order session")
     if from_plan:
@@ -256,6 +262,34 @@ def note_failure(root, day, error):
 def active_plan(book):
     session = book.get("session") or {}
     return book.get("plan") or (session.get("executed_plan") if session.get("pending") else None)
+
+
+def needs_comparison(row):
+    return (row.get("source") == "sina_best_quote"
+            and bool((row.get("executed_plan") or {}).get("submission"))
+            and "quantity" not in (row.get("backtest") or {}))
+
+
+def due_close(book, now):
+    """Return the oldest unfinished step visible in the current account."""
+    if not book["rows"]:
+        return None
+    row = book["rows"][-1]
+    session, plan = book.get("session"), book.get("plan")
+    if needs_comparison(row):
+        return row["at"]
+    if not (session or plan):
+        today_str = now.date().isoformat()
+        hm = now.strftime("%H:%M:%S")
+        if today_str <= row["at"] or hm < "09:25:00":
+            return row["at"]
+        if hm >= "16:30:00":
+            return today_str
+        return None
+    day = session["at"] if session else plan["next_session"]
+    if day and now.isoformat()[:19] >= day + "T16:30:00":
+        return day
+    return None
 
 
 def expire_orders(root, now):
@@ -589,25 +623,32 @@ def compare_close(root, previous, row, rules, limits, daily, previous_closes):
     return result
 
 
-def close_observed(root, book, day, marks):
+def close_observed(root, book, day, marks, *, allow_hold_only: bool = False):
     """Value the recorded account. Missing an execution window expires its orders."""
     session = book.get("session")
     account = session or book["rows"][-1]
     plan = session["executed_plan"] if session else book["plan"]
+    hold_only = False
     if not plan or plan["next_session"] != day:
-        raise ValueError("no instructions for the closing session")
+        if allow_hold_only and not session and not book.get("plan"):
+            plan = {"as_of": book["rows"][-1]["at"], "next_session": day,
+                    "orders": [], "decisions": [], "hold_only": True}
+            hold_only = True
+        else:
+            raise ValueError("no instructions for the closing session")
     positions = account["positions"]
     if any(sym not in marks or not isfinite(marks[sym]) or marks[sym] <= 0 for sym in positions):
         raise ValueError("missing verified closing price for held security")
     pending = plan.get("submission", {})
-    cancelled = ([*session.get("cancelled", []), *({**o, "reason": "day_expired"} for o in session.get("pending", []))] if session else
-                 [*pending.get("cancelled", []), *({**order, "reason": "day_expired" if pending else "execution_window_missed"}
-                  for order in pending.get("orders", plan["orders"]))])
+    cancelled = ([] if hold_only else
+                 ([*session.get("cancelled", []), *({**o, "reason": "day_expired"} for o in session.get("pending", []))] if session else
+                  [*pending.get("cancelled", []), *({**order, "reason": "day_expired" if pending else "execution_window_missed"}
+                   for order in pending.get("orders", plan["orders"]))]))
     row = {"at": day, "cash": account["cash"], "positions": positions,
            "equity": account["cash"] + sum(qty * marks[sym] for sym, qty in positions.items()),
            "trades": session["trades"] if session else [], "cancelled": cancelled,
            "cost_basis": account.get("cost_basis", {}), "closing_marks": marks,
-           "source": session["source"] if session else "no_execution"}
+           "source": "hold_only" if hold_only else (session["source"] if session else "no_execution")}
     append_close(root, row, plan)
 
 
@@ -771,3 +812,370 @@ def accounts(root: Path, days: list[str]) -> dict[str, dict]:
         else:
             raise ValueError(f"paper ledger is missing the account for {day}")
     return states
+
+
+ARCHIVE_DIR = Path("data") / "paper" / "archive"
+
+
+def _doc_strategies(document: dict | None) -> list[dict]:
+    if not isinstance(document, dict):
+        return []
+    raw = document.get("strategies")
+    if isinstance(raw, list) and raw:
+        return [
+            {
+                "module": str(item.get("module") or ""),
+                "config": item.get("config"),
+                "weight": float(item.get("weight", 1.0)),
+                "weight_source": str(item.get("weight_source") or "single"),
+            }
+            for item in raw if item.get("module")
+        ]
+    strategy = document.get("strategy")
+    if strategy:
+        return [{
+            "module": str(strategy),
+            "config": document.get("config"),
+            "weight": 1.0,
+            "weight_source": "single",
+        }]
+    return []
+
+
+def _ledger_brief(document: dict, *, archive_id: str | None = None) -> dict:
+    rows = document.get("rows") or []
+    initial = document.get("initial_cash")
+    baseline = float(rows[0]["equity"]) if rows else (float(initial) if initial else None)
+    final_equity = float(rows[-1]["equity"]) if rows else baseline
+    since = (None if not baseline or final_equity is None else final_equity / baseline - 1.0)
+    return {
+        "id": archive_id,
+        "strategy": document.get("strategy"),
+        "config": document.get("config"),
+        "strategies": _doc_strategies(document),
+        "paper_start": document.get("paper_start"),
+        "days": len(rows),
+        "initial_cash": float(initial) if initial is not None else None,
+        "equity": final_equity,
+        "since_start_pct": since,
+        "created_at": document.get("created_at"),
+        "updated_at": document.get("updated_at"),
+        "reason": document.get("selection_reason"),
+    }
+
+
+def _describe_composition(root: Path, module: str, config_rel: str | None) -> dict | None:
+    """Inspect a strategy's atomic factor composition and dynamic weighting method."""
+    if not module:
+        return None
+    short = module.rsplit(".", 1)[-1]
+    params: dict = {}
+    if config_rel:
+        cfg_path = root / config_rel
+        if cfg_path.is_file():
+            try:
+                params = dict((json.loads(cfg_path.read_text(encoding="utf-8"))).get("params") or {})
+            except (OSError, ValueError):
+                params = {}
+
+    factor_spec: str | None = None
+    if short == "alpha158_dynamic_ridge":
+        factor_spec = "all"
+    elif short == "pillar_price_volume":
+        factor_spec = str(params.get("factors") or "price_volume")
+    elif short == "pillar_fundamental_quality":
+        factor_spec = str(params.get("factors") or "fundamental_quality")
+    elif short == "multi_factor" or "factors" in params:
+        factor_spec = str(params.get("factors") or "all")
+    if factor_spec is None:
+        return None
+
+    try:
+        from core.factor import resolve_factors
+        resolved = resolve_factors(factor_spec)
+    except Exception:
+        return None
+
+    wm = str(params.get("weight_method") or "dynamic_ridge")
+    hl = params.get("ridge_halflife", 90)
+    if wm == "equal":
+        weight_label = "等权秩和（Equal Weight）"
+    elif wm == "rolling_ic":
+        weight_label = f"滚动 {hl} 日半衰期 IC 加权（Rolling IC）"
+    else:
+        weight_label = f"滚动 {hl} 日半衰期在线秩岭回归（Dynamic Ridge）"
+
+    vt = params.get("vol_target")
+    vf = params.get("vol_floor")
+    risk_label = (
+        f"大盘 60 日波动率目标 {float(vt) * 100:.0f}%（敞口下限 {float(vf) * 100:.0f}%）"
+        if vt is not None and vf is not None
+        else None
+    )
+    return {
+        "weight_method": wm,
+        "weight_method_label": weight_label,
+        "ridge_halflife": int(hl),
+        "positions": int(params.get("positions", 15)),
+        "risk_control": risk_label,
+        "factor_count": len(resolved),
+        "factor_ids": [f["id"] for f in resolved],
+        "factors": [
+            {"id": f["id"], "name": f["name"], "category": f["category"]}
+            for f in resolved
+        ],
+    }
+
+
+def configure_live_factors(
+    root: Path,
+    factors: list[str],
+    *,
+    weight_method: str = "dynamic_ridge",
+    ridge_halflife: int = 90,
+    positions: int = 15,
+    reason: str = "ui_factor_config",
+) -> dict:
+    """Save checked atomic factors + weighting method as live multi-factor config and switch."""
+    from core.factor import resolve_factors
+
+    root = Path(root)
+    if not isinstance(factors, list) or not factors:
+        raise ValueError("请至少勾选 1 个单因子")
+    resolved = resolve_factors(",".join(str(x).strip() for x in factors if str(x).strip()))
+    if weight_method not in ("dynamic_ridge", "rolling_ic", "equal"):
+        raise ValueError(f"unsupported weight_method: {weight_method}")
+    hl = max(10, min(1000, int(ridge_halflife)))
+    pos = max(5, min(200, int(positions)))
+
+    # Reuse base execution/market template from alpha158_dynamic_ridge.json if present
+    template_path = root / "configs" / "alpha158_dynamic_ridge.json"
+    if template_path.is_file():
+        doc = json.loads(template_path.read_text(encoding="utf-8"))
+    else:
+        doc = {
+            "dataset_id": "cn_a",
+            "market": {"scope": "CN_A_SH_SZ"},
+            "initial_cash": "1000000",
+            "accounting": "account",
+            "benchmark_id": "nasdaq_composite",
+        }
+    doc["module"] = "plugins.strategies.multi_factor"
+    doc["params"] = {
+        "factors": ",".join(f["id"] for f in resolved),
+        "weight_method": weight_method,
+        "positions": pos,
+        "lookback": 60,
+        "horizon": 5,
+        "training_days": 30,
+        "ridge": 0.05,
+        "ridge_halflife": hl,
+        "price_min": 2.0,
+        "min_amount": 20000000.0,
+        "vol_target": 0.22,
+        "vol_floor": 0.3,
+    }
+    out_rel = Path("configs") / "live_multi_factor.json"
+    out_path = root / out_rel
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return switch_selection(
+        root,
+        [{"module": "plugins.strategies.multi_factor", "config": out_rel.as_posix()}],
+        reason=reason,
+    )
+
+
+def selection_state(root: Path) -> dict:
+    """Return current active live/paper strategy selection and all backed-up archive snapshots."""
+    root = Path(root)
+    doc = _read(root)
+    active = _ledger_brief(doc) if doc is not None else {
+        "id": None, "strategy": None, "config": None, "strategies": [],
+        "paper_start": None, "days": 0, "initial_cash": 1000000.0,
+        "equity": None, "since_start_pct": None, "created_at": None,
+        "updated_at": None, "reason": None,
+    }
+    for item in active.get("strategies") or ():
+        comp = _describe_composition(root, item.get("module") or "", item.get("config"))
+        if comp:
+            item["composition"] = comp
+    archives: list[dict] = []
+    folder = root / ARCHIVE_DIR
+    if folder.is_dir():
+        files = sorted(folder.glob("ledger-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for item in files:
+            try:
+                archived = json.loads(item.read_text(encoding="utf-8"))
+                if not isinstance(archived, dict):
+                    continue
+                brief = _ledger_brief(archived, archive_id=item.name)
+                brief["archived_at"] = datetime.fromtimestamp(
+                    item.stat().st_mtime, tz=timezone.utc,
+                ).isoformat()
+                archives.append(brief)
+            except (OSError, ValueError):
+                continue
+    try:
+        from core.factor import discover_factors
+        available_factors = [
+            {"id": f["id"], "name": f["name"], "category": f["category"]}
+            for _, f in sorted(discover_factors().items())
+        ]
+    except Exception:
+        available_factors = []
+    return {"active": active, "archives": archives, "available_factors": available_factors}
+
+
+def archive_current(root: Path, *, tag: str = "") -> str | None:
+    """Atomically back up the current paper ledger into data/paper/archive/ before replacing it."""
+    root = Path(root)
+    current = path(root)
+    if not current.is_file():
+        return None
+    doc = _read(root)
+    if not doc or (not doc.get("strategy") and not doc.get("rows")):
+        return None
+    folder = root / ARCHIVE_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    short = str(doc.get("strategy") or "empty").rsplit(".", 1)[-1]
+    short = re.sub(r"[^A-Za-z0-9_-]", "", short)[:32] or "ledger"
+    suffix = f"-{re.sub(r'[^A-Za-z0-9_-]', '', tag)[:20]}" if tag else ""
+    name = f"ledger-{stamp}-{short}{suffix}.json"
+    dest = folder / name
+    counter = 1
+    while dest.exists():
+        name = f"ledger-{stamp}-{short}{suffix}-{counter}.json"
+        dest = folder / name
+        counter += 1
+    raw_bytes = current.read_bytes()
+    with NamedTemporaryFile(mode="wb", dir=folder, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(raw_bytes)
+            stream.flush()
+            temp.replace(dest)
+        finally:
+            temp.unlink(missing_ok=True)
+    return name
+
+
+def switch_selection(root: Path, strategies: list[dict], *,
+                     reason: str = "manual_switch",
+                     initial_cash: float | None = None) -> dict:
+    """Replace the active paper strategy/portfolio after backing up the previous ledger."""
+    root = Path(root)
+    if not isinstance(strategies, list):
+        raise ValueError("strategies must be a list")
+    cleaned: list[dict] = []
+    seen: set[str] = set()
+    for item in strategies:
+        if not isinstance(item, dict) or not isinstance(item.get("module"), str) or not item["module"].strip():
+            raise ValueError("each strategy requires a non-empty module string")
+        mod = item["module"].strip()
+        if mod in seen:
+            continue
+        seen.add(mod)
+        weight = item.get("weight")
+        w = 1.0 if weight is None else float(weight)
+        if not isfinite(w) or w <= 0:
+            raise ValueError("strategy weight must be a positive finite number")
+        cfg = item.get("config")
+        if not cfg:
+            short = mod.rsplit(".", 1)[-1]
+            for rel in (Path(f"{short}.json"), Path("configs") / f"{short}.json"):
+                if (root / rel).is_file():
+                    cfg = rel.as_posix()
+                    break
+            else:
+                cfg = None
+        cleaned.append({
+            "module": mod,
+            "config": cfg,
+            "weight": w,
+            "weight_source": str(item.get("weight_source") or ""),
+        })
+
+    if len(cleaned) == 1:
+        cleaned[0]["weight"] = 1.0
+        cleaned[0]["weight_source"] = "single"
+    elif len(cleaned) > 1:
+        total = sum(item["weight"] for item in cleaned)
+        all_equal = len({round(item["weight"], 8) for item in cleaned}) == 1
+        for item in cleaned:
+            item["weight"] = round(item["weight"] / total, 6)
+            if not item["weight_source"]:
+                item["weight_source"] = "equal" if all_equal else "manual"
+
+    previous = _read(root)
+    cash = float(initial_cash) if initial_cash is not None else float(
+        (previous or {}).get("initial_cash") or 1000000.0
+    )
+    archive_current(root, tag="replaced")
+
+    primary = cleaned[0] if cleaned else None
+    now = datetime.now(timezone.utc).isoformat()
+    # Account history (rows, cash, holdings, paper_start) is continuous real-world state.
+    # Switching or evicting strategies MUST preserve the existing ledger history and only
+    # replace the strategy binding + clear stale unexecuted orders from the old strategy.
+    document = dict(previous) if isinstance(previous, dict) else {
+        "created_at": now,
+        "paper_start": None,
+        "version": 2,
+        "rows": [],
+    }
+    document.update({
+        "config": primary["config"] if primary else None,
+        "strategy": primary["module"] if primary else None,
+        "strategies": cleaned,
+        "initial_cash": cash,
+        "plan": None,
+        "selection_reason": reason,
+    })
+    _write(root, document)
+    return selection_state(root)
+
+
+def reset_ledger(root: Path, *, initial_cash: float | None = None,
+                 reason: str = "manual_reset") -> dict:
+    """Dangerous explicit reset: archive current ledger and open a brand-new 1M empty account,
+    preserving the active strategy binding so the next advance opens cleanly."""
+    root = Path(root)
+    previous = _read(root) or {}
+    cash = float(initial_cash) if initial_cash is not None else float(
+        previous.get("initial_cash") or 1000000.0
+    )
+    archive_current(root, tag="before-reset")
+    now = datetime.now(timezone.utc).isoformat()
+    document = {
+        "config": previous.get("config"),
+        "strategy": previous.get("strategy"),
+        "strategies": list(previous.get("strategies") or []),
+        "created_at": now,
+        "paper_start": None,
+        "initial_cash": cash,
+        "version": 2,
+        "rows": [],
+        "plan": None,
+        "selection_reason": reason,
+    }
+    _write(root, document)
+    return selection_state(root)
+
+
+def rollback_selection(root: Path, archive_id: str) -> dict:
+    """Restore an archived paper ledger snapshot, backing up the current one first."""
+    root = Path(root)
+    if not isinstance(archive_id, str) or "/" in archive_id or "\\" in archive_id or not archive_id.startswith("ledger-") or not archive_id.endswith(".json"):
+        raise ValueError("invalid archive_id")
+    source = root / ARCHIVE_DIR / archive_id
+    if not source.is_file():
+        raise FileNotFoundError(f"archive not found: {archive_id}")
+    restored = json.loads(source.read_text(encoding="utf-8"))
+    if not isinstance(restored, dict) or not isinstance(restored.get("rows"), list):
+        raise ValueError("archived ledger is malformed")
+    archive_current(root, tag="before-rollback")
+    restored["selection_reason"] = f"rollback:{archive_id}"
+    _write(root, restored)
+    return selection_state(root)

@@ -1207,10 +1207,10 @@ def _json_value(value):
     from datetime import date as date_type, datetime as datetime_type
     from enum import Enum
 
-    if is_dataclass(value) and not isinstance(value, type):
-        return {item.name: _json_value(getattr(value, item.name)) for item in value.__dataclass_fields__.values()}
     if isinstance(value, Mapping):
         return {str(key): _json_value(item) for key, item in sorted(value.items())}
+    if is_dataclass(value) and not isinstance(value, type):
+        return {item.name: _json_value(getattr(value, item.name)) for item in value.__dataclass_fields__.values()}
     if isinstance(value, (tuple, list)):
         return [_json_value(item) for item in value]
     if isinstance(value, Decimal):

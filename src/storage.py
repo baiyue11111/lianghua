@@ -19,7 +19,7 @@ Writes to a bulk table are staged in a temporary table. ``_physical`` routes
 every read to the staged rows, so a transaction sees its own writes without any
 of them reaching disk; ``_flush`` copies the staged rows to one Parquet file and
 registers it just before COMMIT. A rolled back or crashed write leaves the
-Parquet files untouched, and ``_reconcile`` deletes files no manifest claims.
+committed Parquet files untouched. Opening validates the committed file set.
 """
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import threading
 from uuid import uuid4
 import weakref
@@ -77,6 +78,37 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+def durable(path):
+    """Force one file to stable storage before the manifest claims it.
+
+    ``COPY ... TO`` returns once the bytes reach the OS, not the platter. The
+    manifest row that names the file is committed by DuckDB's WAL, which does
+    fsync, so without this call a power loss can leave a manifest entry whose
+    file is empty or half written -- the exact state that made every later open
+    fail. On macOS ``fsync`` only reaches the drive cache; ``F_FULLFSYNC`` is
+    what the platform documents as stable, so it is what a commit uses.
+    """
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        if sys.platform == 'darwin':
+            import fcntl
+            fcntl.fcntl(descriptor, fcntl.F_FULLFSYNC)
+        else:
+            os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def durable_directory(path):
+    """Persist the directory entry a rename or create just produced."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+
 class DataStore:
     _owners = weakref.WeakValueDictionary()
     _guard = threading.RLock()
@@ -110,6 +142,11 @@ class DataStore:
             # single dataset load asks for the same one thousands of times (every
             # scan resolves its schema first).  The cache is dropped on define.
             self._schemas = {}
+            # A table whose manifest names a part that is not on disk is
+            # degraded, not fatal: the other tables stay usable and the table
+            # itself refuses to be read or written until it is repaired.
+            self._degraded = {}
+            self._strays = []
             config = {'autoinstall_known_extensions': 'false',
                       'autoload_known_extensions': 'false'}
             directory = extension_directory or os.environ.get('LIANGHUA_EXTENSION_DIRECTORY')
@@ -233,6 +270,7 @@ class DataStore:
         return value
 
     def _schema(self, name):
+        self._check_table(name)
         while True:
             with self._schema_lock:
                 epoch = self._schema_epoch
@@ -322,39 +360,67 @@ class DataStore:
         self._connection.execute(f'CREATE OR REPLACE VIEW lake.main.{quote(name)} AS '
                                  + self._view(name, columns))
 
+    STRAY_AGE = 24 * 60 * 60
+    # A file no committed manifest names can only be debris from a commit that
+    # died between COPY and COMMIT. It is still not deleted on sight: a write
+    # in another process may have produced it seconds ago and be about to name
+    # it. Only a file older than this window is unquestionably unreachable,
+    # which is the retention rule Delta's VACUUM uses for the same reason.
+
     def _reconcile(self):
-        """Repair the file set at open; leave the audit to ``verify``.
+        """Verify ownership, degrade what is missing, reclaim only old debris.
 
-        Opening must be cheap. Every process that opens this store -- the
-        service, a collector, a backtest -- used to read every Parquet part and
-        group every logical key, which on eighteen million bars is minutes of
-        startup spent re-proving what the commit that wrote them already
-        proved, and it ran while holding the write lock.
-
-        What open does need is repair: a commit that died between COPY and
-        COMMIT leaves a file no manifest claims, and a manifest entry whose
-        file vanished makes every later read fail in a place that cannot
-        explain itself. Both are visible from the manifest alone, so both stay.
-        ``verify`` is the audit, on demand, when provenance is what is wanted.
+        ``_files`` is the only authority for what a bulk table contains. This
+        method may add nothing to and remove nothing from it, and it may not
+        delete a file a manifest names -- an earlier version swept the folder
+        against the manifest and, when the two path spellings differed, deleted
+        every part the manifest still claimed. That turned one path mismatch
+        into an unopenable store. A missing part is now recorded as a degraded
+        table and a file no manifest names is only reclaimed after
+        ``STRAY_AGE``.
         """
-        connection = self._connection
-        for name, text in connection.execute(
-                'SELECT name, definition FROM lake.main._tables').fetchall():
-            definition = self._decode(text)
-            if definition['storage'] != 'parquet':
+        root = self.parquet.resolve()
+        if root != self.root.resolve() / self.parquet.name:
+            raise DataError('invalid_store', 'Parquet directory belongs to a different data root')
+        claimed = {}
+        for name, path in self._connection.execute(
+                'SELECT table_name, path FROM lake.main._files').fetchall():
+            part = Path(path)
+            if part.resolve().parent != root / name:
+                raise DataError('invalid_store', f'{name}: external Parquet path: {path}')
+            if not part.is_file():
+                self._degraded.setdefault(name.lower(), path)
                 continue
-            rows = connection.execute('SELECT path FROM lake.main._files '
-                                      'WHERE table_name=? ORDER BY path', [name]).fetchall()
-            for (path,) in rows:
-                if not Path(path).exists():
-                    raise DataError('data_corrupt', f'{name}: manifest file is missing: {path}')
-            claimed = {str(Path(path)) for (path,) in rows}
-            folder = self.parquet / name
-            if folder.exists():
-                for stray in folder.glob('*.parquet'):
-                    if str(stray) not in claimed:
-                        stray.unlink()
-            self._render(name, definition['columns'])
+            claimed.setdefault(name, set()).add(str(part.resolve()))
+        now = datetime.now(timezone.utc).timestamp()
+        for folder in root.iterdir() if root.exists() else ():
+            if not folder.is_dir():
+                continue
+            for part in folder.glob('*.parquet'):
+                if str(part.resolve()) in claimed.get(folder.name, ()):
+                    continue
+                try:
+                    if now - part.stat().st_mtime < self.STRAY_AGE:
+                        self._strays.append(part)
+                        continue
+                    part.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def _check_table(self, name):
+        reason = self._degraded.get(name.lower())
+        if reason is not None:
+            raise DataError('data_corrupt',
+                            f'{name}: manifest file is missing: {reason}; restore the part '
+                            'or run tools/verify before using this table')
+
+    def degraded(self):
+        """Tables whose manifest names a part that is absent, and why."""
+        return dict(self._degraded)
+
+    def strays(self):
+        """Files no manifest names that are too new to reclaim yet."""
+        return [str(path) for path in self._strays]
 
     def verify(self, name=None):
         """Audit every part's row count and every table's logical keys.
@@ -458,6 +524,10 @@ class DataStore:
                 Path(path).unlink()
             except FileNotFoundError:
                 pass
+        # The lists themselves are per-transaction state. Leaving a consumed
+        # entry behind lets a later phase delete a file its commit did name.
+        self._local.written = []
+        self._local.removed = []
 
     def _flush(self):
         """Copy staged rows into one immutable Parquet file per table."""
@@ -476,6 +546,8 @@ class DataStore:
             connection.execute(f'COPY (SELECT * FROM {source}) TO {literal(path)}'
                                ' (FORMAT PARQUET, COMPRESSION ZSTD)')
             self._local.written.append(path)
+            durable(path)
+            durable_directory(folder)
             if name in getattr(self._local, 'full', ()):
                 stale = [row[0] for row in connection.execute(
                     'SELECT path FROM lake.main._files WHERE table_name=?', [name]).fetchall()]
@@ -594,6 +666,7 @@ class DataStore:
                             if node.get('type') == 'TABLE_FUNCTION':
                                 raise DataError('invalid_query', 'SQL scan does not execute table functions')
                             if node.get('type') == 'BASE_TABLE':
+                                self._check_table(node['table_name'])
                                 if (node.get('catalog_name', '').lower() not in ('', 'lake')
                                         or node.get('schema_name', '').lower() not in ('', 'main')
                                         or node['table_name'].lower() not in registered | scope):
@@ -853,6 +926,8 @@ class DataStore:
                 f'COPY (SELECT {projection} FROM read_parquet([{", ".join(map(literal, small))}],'
                 f' union_by_name=true)) TO {literal(path)} (FORMAT PARQUET, COMPRESSION ZSTD)')
             self._local.written.append(path)
+            durable(path)
+            durable_directory(path.parent)
             count = connection.execute('SELECT count(*) FROM read_parquet(?)', [str(path)]).fetchone()[0]
             connection.execute('DELETE FROM lake.main._files WHERE table_name = ? '
                                'AND list_contains(?, path)', [name, list(map(str, small))])

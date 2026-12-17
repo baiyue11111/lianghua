@@ -1095,10 +1095,32 @@ class Methods:
         # packets); only the columns actually provided are written.
         return {name: kind for name, kind in types.items() if name in columns}
 
+    def _read_records(self, reference, filters=()):
+        columns = self.data.definition(reference[5:]).columns
+        table = self.data.table(reference, filters=filters)
+        rows = table.to_pylist()
+        for name, kind in columns.items():
+            if kind == 'JSON':
+                for row in rows:
+                    if row[name] is not None:
+                        row[name] = json.loads(row[name])
+        return table, rows, columns
+
     def _source_rows(self, identity, kind='records'):
         with self.data.transaction(readonly=True):
-            reference = self.data.source(identity, kind)
-            return self.data.table(reference).to_pylist()
+            return self._read_records(self.data.source(identity, kind))[1]
+
+    def _prior(self, identity, filters=()):
+        """An unbound source has no prior rows. A broken bound table must fail."""
+        with self.data.transaction(readonly=True):
+            try:
+                reference = self.data.source(identity, 'records')
+            except DataError as error:
+                if error.code != 'missing':
+                    raise
+                return [], {}
+            _, rows, columns = self._read_records(reference, filters)
+            return rows, columns
 
     def _stored_calendar(self, dataset):
         """The dataset's calendar, read once per publish instead of per code.
@@ -1130,18 +1152,17 @@ class Methods:
             values = list(value)
         else:
             raise ValueError(f"{name} must be comma text or a list")
-        result = []
+        result = {}
         for item in values:
             if not isinstance(item, str) or not item.strip():
                 raise ValueError(f"{name} contains an empty item")
             item = item.strip()
-            if item not in result:
-                result.append(item)
+            result[item] = None
         if not result:
             if name == "codes" and not isinstance(value, str):
                 return []
             raise ValueError(f"{name} is required")
-        return result
+        return list(result)
 
     @classmethod
     def prepare_request(cls, source: Mapping, request: Mapping) -> dict:
@@ -1197,7 +1218,7 @@ class Methods:
         frozen_request = deepcopy(dict(request))
         date_field = getattr(handler, 'date_field', None)
         if date_field is not None and not request.get('force'):
-            current = self._source_rows(self._identity(source))
+            current, _ = self._prior(self._identity(source))
             for row in current:
                 handler.validate_record(row)
             frozen_request['completed_dates'] = sorted({row[date_field] for row in current})
@@ -1818,29 +1839,18 @@ class Methods:
         if any(not isinstance(row, Mapping) or any(row.get(key) is None for key in keys)
                         for row in incoming):
             raise DataError("invalid_packet", "record identity fields are required")
-        try:
-            reference = self.data.source(self._identity(source), 'records')
+        old, columns = [], {}
+        if incoming:
             filters = tuple(Filter(key, 'in', tuple(dict.fromkeys(row[key] for row in incoming)))
                             for key in keys)
-            old = self.data.table(reference, filters=filters).to_pylist() if incoming else []
-        except DataError as error:
-            if error.code != 'missing':
-                raise
-            old = []
+            old, columns = self._prior(self._identity(source), filters)
         records, failures = self.merge_records(old, incoming, keys,
             refresh=packet.get('request', {}).get('refresh') is True)
         if dry_run:
             return {'records': len(records), 'incoming': len(incoming), 'failures': failures}
         if records:
-            declared_types = {**getattr(handler, 'types', {}),
+            declared_types = {**columns, **getattr(handler, 'types', {}),
                               **source.get('params', {}).get('types', {})}
-            try:
-                reference = self.data.source(self._identity(source), 'records')
-            except DataError as error:
-                if error.code != 'missing':
-                    raise
-            else:
-                declared_types = {**self.data.definition(reference[5:]).columns, **declared_types}
             types = self._types(records, declared_types)
             self._replace_source_rows(self._identity(source), 'records', records, keys, types)
         rejected = {item['code'] for item in failures}
@@ -1891,12 +1901,7 @@ class Methods:
             raise DataError('invalid_schema', 'facts identity and time columns must be declared')
         incoming = [{name: deepcopy(item) for name, item in row.items() if name != 'raw_page'}
                     for row in packet['records']]
-        try:
-            old = self._source_rows(source_id, 'records')
-        except DataError as error:
-            if error.code != 'missing':
-                raise
-            old = []
+        old, _ = self._prior(source_id)
         for row in old:
             handler.validate_record(row)
         records, failures = self.merge_records(old, incoming, handler.keys, immutable=True)
@@ -1993,8 +1998,7 @@ class Methods:
                     'limit': limit, 'total': len(rows)}
         with self.data.transaction(readonly=True):
             reference = self.data.source(self._identity(source), 'records')
-            content = self.data.table(reference)
-            rows = content.to_pylist()
+            content, rows, _ = self._read_records(reference)
         dates = [str(row[name]) for row in rows for name in ("date", "data_at", "published_at")
                  if row.get(name) is not None]
         from market import digest as table_digest
@@ -2454,6 +2458,23 @@ class Methods:
             self.data.put_rows('collection_audit', [row], keys=('id',), on_conflict='skip')
         return dict(event)
 
+
+    def check_codes(self, source, request):
+        """Split a shared date range into the same coverage records as individual checks."""
+        if source.get('data_type') not in ('market_facts', 'daily') and source.get('method') != 'daily':
+            return {code: self.inspect(source, {**request, 'codes': [code]})['coverage']
+                    for code in request['codes']}
+        coverage = self.inspect(source, request)['coverage']
+        if source.get('data_type') == 'market_facts':
+            missing, unknown = set(coverage['missing']), set(coverage['unknown'])
+            return {code: {**coverage, 'missing': [key] if key in missing else [],
+                           'unknown': [key] if key in unknown else [],
+                           'complete': key not in missing and key not in unknown}
+                    for code in request['codes'] for key in (normalize_security_id(code),)}
+        valid = bool(coverage['sessions']) and coverage['calendar_complete'] and coverage.get(
+            'calendar_evidence_complete', True)
+        return {code: {**coverage, 'missing': {code: days}, 'complete': valid and not days}
+                for code, days in coverage['missing'].items()}
 
     def inspect(self, source, value):
         result = {}
@@ -3391,6 +3412,7 @@ class Securities:
 
 class News:
     keys = ('url',)
+    types = {'articles': 'JSON'}
     date_field = 'date'
 
     @staticmethod
@@ -3646,11 +3668,19 @@ class FredSeries:
         self.transport = self.get if transport is None else transport
 
     @staticmethod
-    def get(url):
-        import requests
-        response = requests.get(url, timeout=DEFAULT_TIMEOUT)
+    def url(series, start, end):
+        query = urlencode({"id": series, "cosd": start, "coed": end})
+        return "https://fred.stlouisfed.org/graph/fredgraph.csv?" + query
+
+    @staticmethod
+    def response(url, headers=None):
+        response = session().get(url, headers=headers, timeout=DEFAULT_TIMEOUT)
         response.raise_for_status()
-        return response.text
+        return response
+
+    @staticmethod
+    def get(url):
+        return FredSeries.response(url).text
 
     def collect(self, request):
         import csv
@@ -3668,8 +3698,7 @@ class FredSeries:
             if market != 'fred' or not re.fullmatch(r'[a-z][a-z0-9_]*', series):
                 raise ValueError('FRED series identity is invalid')
             series = series.upper()
-            url = 'https://fred.stlouisfed.org/graph/fredgraph.csv?' + urlencode(
-                {'id': series, 'cosd': start.isoformat(), 'coed': end.isoformat()})
+            url = self.url(series, start, end)
             text = self.transport(url)
             rows = csv.DictReader(io.StringIO(text))
             if rows.fieldnames != ['observation_date', series]:

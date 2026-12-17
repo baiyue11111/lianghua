@@ -7,12 +7,16 @@ import math
 import numpy as np
 import re
 from bisect import bisect_right
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from hashlib import sha256
-from market import HistoryView, adjust_calendar, adjust_calendar_ref
+from core.calculation import (AdjustedPricePanel, AdjustmentCoverageError, CoverageIssue,
+                              FactorEvent, ListingAnchorEvidence, SourceHash)
+from market import HistoryView, adjust_calendar, adjust_calendar_ref, digest
+from market.columns import Bars, Column, Fields, History, previous
+from plugins.data import _dt_us
 from protocol import (
     Bar,
     DataError,
@@ -32,47 +36,26 @@ from protocol import (
     TableQuery,
 )
 from typing import Callable
-
-def _digest(value):
-    from market import digest
-    return digest(value)
 from zoneinfo import ZoneInfo
-
-def _session_values(array, column):
-    """One session of a value matrix as Python floats, absent values as ``None``.
-
-    Indexing a matrix per symbol returns a numpy scalar, and testing it with
-    ``np.isfinite`` pays a ufunc round trip for every cell. Summed over the
-    cross-section that was tens of thousands of calls per session; one vector
-    pass per field answers the same question with one call.
-    """
-    values = array[:, column]
-    return [None if value != value else value
-            for value in np.where(np.isfinite(values), values, np.nan).tolist()]
 
 
 def _load_factor_cache(path: str, symbol: str, start: date,
                        end: date, read: Callable[[str], dict]) -> tuple[tuple[FactorEvent, ...], SourceHash]:
-    from core.calculation import FactorEvent, SourceHash
-    raw_file = read(path)
-    payload = raw_file
+    payload = read(path)
     code = normalize_security_id(symbol)
     rows, _ = validate_facts(payload, kind="adjust", code=code,
                               start=start.isoformat(), end=end.isoformat(), year=None)
     events = []
-    last_event = None
     for row in rows:
         effective = date.fromisoformat(row["date"])
         fore = float(row["forward"])
         back = float(row["backward"])
         events.append(FactorEvent(symbol, effective, fore, back))
-        last_event = effective
-    return tuple(events), SourceHash(str(path), _digest(raw_file))
+    return tuple(events), SourceHash(str(path), digest(payload))
 
 
 def _load_stock_basic_anchor(path: str, symbol: str, first_bar: date,
                              read: Callable[[str], dict]) -> tuple[ListingAnchorEvidence, SourceHash]:
-    from core.calculation import ListingAnchorEvidence, SourceHash
     """Use a normalized security fact as listing-anchor evidence."""
     file_bytes = read(path)
     payload = file_bytes
@@ -89,12 +72,11 @@ def _load_stock_basic_anchor(path: str, symbol: str, first_bar: date,
     if ipo_date != first_bar:
         raise ValueError(f"security listing {ipo_date} does not equal first raw bar {first_bar}")
     return (ListingAnchorEvidence(symbol, ipo_date, str(path), source_hash),
-            SourceHash(str(path), _digest(file_bytes)))
+            SourceHash(str(path), digest(file_bytes)))
 
 
 def _load_factor_history(symbol: str, changes: tuple[dict, ...], read: Callable[[str], dict],
                          refs, conflicts):
-    from core.calculation import FactorEvent
     """Use explicit alias intervals, checking unchanged basis at each seam.
 
     A rename is not a distribution. A numerical discontinuity requires further
@@ -140,7 +122,6 @@ def _load_factor_history(symbol: str, changes: tuple[dict, ...], read: Callable[
 
 
 def _load_code_changes(path: str, read: Callable[[str], dict]) -> tuple[tuple[dict, ...], SourceHash]:
-    from core.calculation import SourceHash
     file_bytes = read(path)
     payload = file_bytes
     if not isinstance(payload, dict) or payload.get("schema") != 1 or not isinstance(payload.get("events"), list):
@@ -182,7 +163,7 @@ def _load_code_changes(path: str, read: Callable[[str], dict]) -> tuple[tuple[di
                 raise ValueError("reverse code-change dates")
             previous_date = change["effective_date"]
             code = change["new_code"]
-    return tuple(changes), SourceHash(str(path), _digest(file_bytes))
+    return tuple(changes), SourceHash(str(path), digest(file_bytes))
 
 
 def _float_or_nan(value: object, field: str, code: str, day: str,
@@ -298,8 +279,6 @@ def _traded_bar(status: object, prices: tuple[float, float, float, float],
 def _load_adjusted_panel(data, dataset, *, factor_start, factor_end, code_changes_path,
                          stock_basic_dir=True, symbols=None, date_start=None, date_end=None,
                          factor_template, stock_basic_template, read, as_of=None):
-    from core.calculation import (AdjustedPricePanel, AdjustmentCoverageError, CoverageIssue,
-                                  SourceHash)
     """Load the *entire* supplied A-share source with fail-closed factor coverage.
 
     A first bar preceding the first adjustment requires a verified listing date
@@ -321,7 +300,7 @@ def _load_adjusted_panel(data, dataset, *, factor_start, factor_end, code_change
     selected = data.table(daily_dir, filters=filters)
     if selected.num_rows == 0:
         raise AdjustmentCoverageError((CoverageIssue('*', 'missing_source', daily_dir),))
-    source_hashes = (SourceHash(daily_dir, _digest(selected)),)
+    source_hashes = (SourceHash(daily_dir, digest(selected)),)
     needed_cols = ("code", "date", "open", "high", "low", "close", "volume", "amount", "tradestatus", "name")
     if all(col in selected.schema.names for col in needed_cols):
         selected = selected.select(list(needed_cols))
@@ -411,7 +390,7 @@ def _load_adjusted_panel(data, dataset, *, factor_start, factor_end, code_change
         # rule because a snapshot collected later cannot prove an earlier view.
         calendar_doc = adjust_calendar(data, dataset) if as_of is None else None
         if calendar_doc is not None:
-            source_hashes += (SourceHash(adjust_calendar_ref(dataset), _digest(calendar_doc)),)
+            source_hashes += (SourceHash(adjust_calendar_ref(dataset), digest(calendar_doc)),)
         checked_days = set(calendar_doc['days']) if calendar_doc else set()
         watermark = date.fromisoformat(calendar_doc['known_through']) if calendar_doc else None
         events_by_code = {}
@@ -812,10 +791,6 @@ def _load_dataset(data, query):
         raise ValueError('historical adapter supports daily adjusted signal data only')
     dataset_id=query.dataset
     read = data.object
-    def source_ref(name):
-        return name, None, None
-    def related_name(base, child):
-        return child
     manifest=data.manifest(dataset_id)
     overlap=set(manifest.get('fields',{}))&provided
     if overlap: raise ValueError('reserved price fields cannot be redefined: '+', '.join(sorted(overlap)))
@@ -855,11 +830,10 @@ def _load_dataset(data, query):
             raise ValueError(f'declared fact table must be bound as evidence: {name}')
     prefetched_facts={}
     def evidence(name):
-        path, _, _ = source_ref(name)
-        if str(path) not in hashes:
-            hashes[str(path)]=_digest(prefetched_facts[name]) if name in prefetched_facts else data.evidence(name)
-        account_files[str(path)]=hashes[str(path)]
-        return path
+        if name not in hashes:
+            hashes[name]=digest(prefetched_facts[name]) if name in prefetched_facts else data.evidence(name)
+        account_files[name]=hashes[name]
+        return name
     def market_evidence(name):
         path=evidence(name)
         market_files[str(path)]=hashes[str(path)]
@@ -872,7 +846,6 @@ def _load_dataset(data, query):
     calendar_payload=read(calendar_name)
     calendar, coverage = _calendar_facts(calendar_payload)
     calendar_start=coverage[0][0]
-    calendar_end=coverage[-1][1]
     bars_dir=inputs['bars']
     adjustments=inputs['adjustments']
     securities=inputs['securities']
@@ -887,12 +860,11 @@ def _load_dataset(data, query):
         raise ValueError('declared security scope contains duplicate identities')
     requested_ids=None if query.symbols is None else tuple(
         normalize_security_id(symbol) for symbol in query.symbols)
-    if requested_ids is not None and len(set(requested_ids)) != len(requested_ids):
+    output_by_id = dict(zip(requested_ids, query.symbols)) if requested_ids is not None else {}
+    if requested_ids is not None and len(output_by_id) != len(requested_ids):
         raise ValueError('requested symbols contain duplicate identities')
     if requested_ids is not None and declared_ids and not set(requested_ids) <= set(declared_ids):
         raise ValueError('requested symbols are outside supplied dataset')
-    if query.universe!='dataset' and scope['universe']!=query.universe:
-        raise ValueError('universe_scope_mismatch: dataset scope does not satisfy the requested universe')
     if query.start < calendar[0] or query.end > calendar[-2]:
         raise ValueError('requested interval is outside historical snapshot')
     if query.universe!='dataset' and requested_ids is not None and set(requested_ids)!=set(declared_ids):
@@ -906,7 +878,6 @@ def _load_dataset(data, query):
     if start_index < warmup:
         raise ValueError(f'insufficient pre-start history: requires {warmup} sessions (strategy and execution)')
     read_start=calendar[start_index-warmup]
-    actual_start=calendar[start_index]
     actual_end=calendar[end_index]
     plugins=manifest.get('signal_plugins',{})
     if not isinstance(plugins,dict):
@@ -929,7 +900,7 @@ def _load_dataset(data, query):
     panel=_load_adjusted_panel(
         data,dataset_id,
         factor_start=factor_start,factor_end=factor_end,
-        code_changes_path=market_evidence(changes_name),stock_basic_dir=source_ref(stock_dir)[0],
+        code_changes_path=market_evidence(changes_name),stock_basic_dir=stock_dir,
         symbols=selected_symbols,date_start=read_start,date_end=read_end,
         factor_template=adjustments['template'],
         stock_basic_template=securities['template'],
@@ -1020,7 +991,7 @@ def _load_dataset(data, query):
     if policy['schema']!=1 or policy['investor']!='domestic_individual_unrestricted_a_share':
         raise ValueError('unsupported investor account policy')
     for source in policy['sources']:
-        source_name=related_name(policy_name,source['file'])
+        source_name=source['file']
         path=evidence(source_name)
         if hashes[str(path)]!=source['sha256']: raise ValueError('policy source hash mismatch')
     policy_hash=hashes[str(policy_file)]
@@ -1031,7 +1002,7 @@ def _load_dataset(data, query):
     for action in reconcile_corporate_actions(observations,{code:code for code in selected_codes}):
         terms,sources=facts[(action.security_id,action.distribution_id)]
         credit,nominal,reserve=terms
-        output_code=(query.symbols[requested_ids.index(normalize_security_id(action.security_id))]
+        output_code=(output_by_id[normalize_security_id(action.security_id)]
                      if requested_ids is not None else action.event.code)
         event=replace(action.event,code=output_code)
         source_hash=canonical_hash({'observations':[source for source,_ in action.observations],'sources':sources})
@@ -1132,7 +1103,7 @@ def _load_dataset(data, query):
                 relation = '"' + file_name[5:].replace('"', '""') + '"'
                 table=data.scan(SQLQuery(f'SELECT {projected} FROM {relation} WHERE {conditions} ORDER BY {projected}',
                                          tuple(aliases for _ in code_columns))).table
-                hashes[file_name] = _digest(table)
+                hashes[file_name] = digest(table)
                 market_files[file_name] = account_files[file_name] = hashes[file_name]
                 for name in names:
                     kind=table.schema.field(facts_extra[name]['column']).type
@@ -1281,11 +1252,10 @@ def _load_dataset(data, query):
                 category='renamed_aliases'
             else:
                 category='missing_prices'
-            quality[category].append(query.symbols[requested_ids.index(identity)])
+            quality[category].append(output_by_id[identity])
         scope['data_quality']=quality
         order=tuple(rows.get(identity) for identity in requested_ids)
         output_symbols=tuple(query.symbols)
-        output_by_id=dict(zip(requested_ids,output_symbols))
         dest_idx=np.fromiter((index for index,old in enumerate(order) if old is not None),dtype=np.intp)
         src_idx=np.fromiter((old for old in order if old is not None),dtype=np.intp)
         def reorder(values):
@@ -1293,7 +1263,6 @@ def _load_dataset(data, query):
             if dest_idx.size:
                 output[dest_idx]=values[src_idx]
             return output
-        from core.calculation import FactorEvent, ListingAnchorEvidence
         panel=replace(panel,symbols=output_symbols,
             names=tuple(panel.names[index] if index is not None else symbol for symbol,index in zip(output_symbols,order)),
             raw_open=reorder(panel.raw_open),raw_high=reorder(panel.raw_high),
@@ -1312,14 +1281,13 @@ def _load_dataset(data, query):
         'tax':query.tax,'inputs':inputs,'price_basis':'backward-factor-signal-index','fields':manifest.get('fields',{})})
     scope['delistings']=_delisting_evidence(data, panel.symbols)
     return (panel, calendar, {day: tuple(actions) for day, actions in day_inputs.items()},
-            hashes, data_hash, {'policy': policy, 'source_hash': policy_hash},
+            hashes, data_hash, {'fees': fees, 'tax_policy': taxes},
             canonical_hash({'files': account_files, 'facts': [
                 (identity, tuple(None if value is None else str(value) for value in terms), sources)
                 for identity, (terms, sources) in sorted(facts.items())]}),
             field_data, scope, plugins)
 
 def _prepare_raw_dataset(data, query):
-    import pyarrow as pa
     compare_only = query.purpose == "compare"
     required = tuple(query.fields) if compare_only else EXECUTION_FIELDS
     if query.frequency != "daily" or query.price_basis != "raw":
@@ -1343,7 +1311,6 @@ def _prepare_raw_dataset(data, query):
     read_days = run_days + (sessions[end_index + 1],)
     if not _calendar_covers(coverage, run_days[0], read_days[-1]):
         raise ValueError("calendar coverage does not cover raw query warm-up, interval, and sentinel")
-    needed_years = {str(day.year) for day in read_days}
     start_value = run_days[0]
     end_value = run_days[-1]
     scope = dict(manifest["scope"])
@@ -1378,7 +1345,7 @@ def _prepare_raw_dataset(data, query):
     end_value_for_filter=end_value if definition.columns['date']=='DATE' else end_value.isoformat()
     table=data.table(reference,columns=columns,filters=(Filter('code','in',read_symbols),
         Filter('date','ge',date_value),Filter('date','le',end_value_for_filter)))
-    source_hashes[reference]=_digest(table)
+    source_hashes[reference]=digest(table)
     for row in table.to_pylist():
         key = (normalize_security_id(str(row.get("code"))), str(row.get("date")))
         if not key[0] or key[0] == "None":
@@ -1472,283 +1439,16 @@ def _prepare_raw_dataset(data, query):
     )
 
 
-_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
-
-
-def _dt_us(dt: datetime) -> int:
-    delta = dt.astimezone(timezone.utc) - _EPOCH_UTC
-    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
-
-
-def _ffill_shifted(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """Most recent valid observation strictly before each column."""
-    n, t = valid.shape
-    out = np.full((n, t), np.nan, dtype=np.float64)
-    if t <= 1:
-        return out
-    idx = np.where(valid[:, :-1], np.arange(t - 1, dtype=np.int32)[None, :], -1)
-    np.maximum.accumulate(idx, axis=1, out=idx)
-    has = idx >= 0
-    rows = np.broadcast_to(np.arange(n, dtype=np.int32)[:, None], (n, t - 1))
-    out[:, 1:][has] = values[rows[has], idx[has]]
-    return out
-
-
 def _as_decimal(value: float) -> Decimal:
     return Decimal(str(value))
-
-
-def _as_float(value: float) -> float:
-    return value
-
-
-def _as_str(value: float) -> str:
-    return str(value)
-
-
-class _ColumnCellView(Mapping):
-    """Read-only per-(symbol, day) mapping backed directly by columnar matrices."""
-
-    __slots__ = ("_sources", "_field_names", "_row", "_col")
-    _readonly_view = True
-
-    def __init__(self, sources, field_names, row, col):
-        self._sources = sources
-        self._field_names = field_names
-        self._row = row
-        self._col = col
-
-    def __getitem__(self, name):
-        arr = self._sources.get(name)
-        if arr is None:
-            raise KeyError(name)
-        val = float(arr[self._row, self._col])
-        return val if math.isfinite(val) else None
-
-    def __contains__(self, name):
-        return name in self._sources
-
-    def __iter__(self):
-        return iter(self._field_names)
-
-    def __len__(self):
-        return len(self._field_names)
-
-
-class _ColumnFieldsView(Mapping):
-    """Read-only per-day symbol->fields view sharing underlying NumPy arrays."""
-
-    __slots__ = ("_symbols", "_sym_index", "_row_indices", "_sources", "_field_names", "_col")
-    _readonly_view = True
-    _columnar = True
-
-    def __init__(self, symbols, sym_index, row_indices, sources, field_names, col):
-        self._symbols = symbols
-        self._sym_index = sym_index
-        self._row_indices = row_indices
-        self._sources = sources
-        self._field_names = field_names
-        self._col = col
-
-    def __getitem__(self, symbol):
-        row = self._sym_index[symbol]
-        return _ColumnCellView(self._sources, self._field_names, row, self._col)
-
-    def __contains__(self, symbol):
-        return symbol in self._sym_index
-
-    def __iter__(self):
-        return iter(self._symbols)
-
-    def __len__(self):
-        return len(self._symbols)
-
-    def subset(self, symbols):
-        if symbols == self._symbols:
-            return self
-        sym_index = {symbol: self._sym_index[symbol] for symbol in symbols}
-        row_indices = np.fromiter(sym_index.values(), dtype=np.intp, count=len(symbols))
-        return _ColumnFieldsView(symbols, sym_index, row_indices, self._sources, self._field_names, self._col)
-
-
-class _SymbolHistorySeq(Sequence):
-    """Lazy HistoryBar sequence slicing directly into columnar NumPy matrices."""
-
-    __slots__ = ("_sources", "_field_names", "_timestamps", "_row", "_start", "_end")
-
-    def __init__(self, sources, field_names, timestamps, row, start, end):
-        self._sources = sources
-        self._field_names = field_names
-        self._timestamps = timestamps
-        self._row = row
-        self._start = start
-        self._end = end
-
-    def __len__(self):
-        return self._end - self._start
-
-    def __bool__(self):
-        return self._end > self._start
-
-    def __getitem__(self, index):
-        n = self._end - self._start
-        if isinstance(index, slice):
-            s, e, step = index.indices(n)
-            if step == 1:
-                return _SymbolHistorySeq(
-                    self._sources, self._field_names, self._timestamps,
-                    self._row, self._start + s, self._start + e,
-                )
-            return tuple(
-                HistoryBar(self._timestamps[self._start + i],
-                           _ColumnCellView(self._sources, self._field_names, self._row, self._start + i))
-                for i in range(s, e, step)
-            )
-        if index < 0:
-            index += n
-        if index < 0 or index >= n:
-            raise IndexError("history index out of range")
-        col = self._start + index
-        return HistoryBar(self._timestamps[col], _ColumnCellView(self._sources, self._field_names, self._row, col))
-
-    def __iter__(self):
-        sources, names, timestamps, row = self._sources, self._field_names, self._timestamps, self._row
-        for col in range(self._start, self._end):
-            yield HistoryBar(timestamps[col], _ColumnCellView(sources, names, row, col))
-
-    def __eq__(self, other):
-        if isinstance(other, _SymbolHistorySeq):
-            if (self._sources is other._sources and self._field_names == other._field_names
-                    and self._timestamps is other._timestamps and self._row == other._row
-                    and self._start == other._start and self._end == other._end):
-                return True
-            return len(self) == len(other) and all(a == b for a, b in zip(self, other))
-        if isinstance(other, tuple):
-            return len(self) == len(other) and all(a == b for a, b in zip(self, other))
-        return NotImplemented
-
-
-class _ColumnHistoryView(Mapping):
-    """Read-only per-day symbol->HistoryBar sequence backed by columnar matrices."""
-
-    __slots__ = ("_symbols", "_sym_index", "_row_indices", "_sources", "_field_names", "_timestamps", "_start", "_end")
-    _readonly_view = True
-    _columnar = True
-
-    def __init__(self, symbols, sym_index, row_indices, sources, field_names, timestamps, start, end):
-        self._symbols = symbols
-        self._sym_index = sym_index
-        self._row_indices = row_indices
-        self._sources = sources
-        self._field_names = field_names
-        self._timestamps = timestamps
-        self._start = start
-        self._end = end
-
-    def __getitem__(self, symbol):
-        row = self._sym_index[symbol]
-        return _SymbolHistorySeq(self._sources, self._field_names, self._timestamps, row, self._start, self._end)
-
-    def __contains__(self, symbol):
-        return symbol in self._sym_index
-
-    def __iter__(self):
-        return iter(self._symbols)
-
-    def __len__(self):
-        return len(self._symbols)
-
-    def subset(self, symbols):
-        if symbols == self._symbols:
-            return self
-        sym_index = {symbol: self._sym_index[symbol] for symbol in symbols}
-        row_indices = np.fromiter(sym_index.values(), dtype=np.intp, count=len(symbols))
-        return _ColumnHistoryView(
-            symbols, sym_index, row_indices, self._sources,
-            self._field_names, self._timestamps, self._start, self._end,
-        )
-
-
-class _ColumnBarsView(Mapping):
-    """Read-only per-day symbol->Bar mapping backed by execution price columns."""
-
-    __slots__ = ("_symbols", "_sym_index", "_day", "_exec_cols", "_mask")
-    _readonly_view = True
-
-    def __init__(self, symbols, sym_index, day, exec_cols, mask):
-        self._symbols = symbols
-        self._sym_index = sym_index
-        self._day = day
-        self._exec_cols = exec_cols
-        self._mask = mask
-
-    def __getitem__(self, symbol):
-        idx = self._sym_index.get(symbol)
-        if idx is None or not self._mask[idx]:
-            raise KeyError(symbol)
-        o, h, l, c, v, a = self._exec_cols
-        return Bar(symbol, self._day, float(o[idx]), float(h[idx]), float(l[idx]),
-                   float(c[idx]), float(v[idx]), float(a[idx]))
-
-    def __contains__(self, symbol):
-        idx = self._sym_index.get(symbol)
-        return idx is not None and bool(self._mask[idx])
-
-    def __iter__(self):
-        symbols = self._symbols
-        for idx in np.flatnonzero(self._mask):
-            yield symbols[idx]
-
-    def __len__(self):
-        return int(np.count_nonzero(self._mask))
-
-    def __bool__(self):
-        return bool(self._mask.any())
-
-
-class _ColumnScalarView(Mapping):
-    """Read-only per-day symbol->scalar mapping with lazy type conversion."""
-
-    __slots__ = ("_symbols", "_sym_index", "_values", "_mask", "_convert")
-    _readonly_view = True
-
-    def __init__(self, symbols, sym_index, values, mask, convert):
-        self._symbols = symbols
-        self._sym_index = sym_index
-        self._values = values
-        self._mask = mask
-        self._convert = convert
-
-    def __getitem__(self, symbol):
-        idx = self._sym_index.get(symbol)
-        if idx is None or not self._mask[idx]:
-            raise KeyError(symbol)
-        return self._convert(float(self._values[idx]))
-
-    def __contains__(self, symbol):
-        idx = self._sym_index.get(symbol)
-        return idx is not None and bool(self._mask[idx])
-
-    def __iter__(self):
-        symbols = self._symbols
-        for idx in np.flatnonzero(self._mask):
-            yield symbols[idx]
-
-    def __len__(self):
-        return int(np.count_nonzero(self._mask))
-
-    def __bool__(self):
-        return bool(self._mask.any())
 
 
 def _prepare_dataset(data, query):
     if query.price_basis == "raw":
         return _prepare_raw_dataset(data, query)
-    from core.calculation import Calculation, FeePolicy, TaxPolicy
-    panel, calendar, account_inputs, hashes, data_hash, policy, account_hash, field_data, scope, plugins = _load_dataset(data, query)
-    end_index = max(index for index, day in enumerate(calendar[:-1]) if day <= query.end)
-    run_calendar = calendar[:end_index + 2]
-    t_len = end_index + 1
+    from core.calculation import Calculation
+    panel, calendar, account_inputs, hashes, data_hash, policies, account_hash, field_data, scope, plugins = _load_dataset(data, query)
+    t_len = len(calendar) - 1
     amount_liquidity = Calculation.own_day_rolling_mean(panel.amount, LIQUIDITY_WINDOW, panel.traded_bar)
     volume_liquidity = Calculation.own_day_rolling_mean(panel.volume, LIQUIDITY_WINDOW, panel.traded_bar)
     sources = {"open": panel.raw_open, "high": panel.raw_high, "low": panel.raw_low,
@@ -1759,53 +1459,51 @@ def _prepare_dataset(data, query):
     symbols = tuple(panel.symbols)
     sym_index = {symbol: row for row, symbol in enumerate(symbols)}
     tz_shanghai = ZoneInfo("Asia/Shanghai")
-    timestamps = tuple(datetime.combine(day, time(15), tzinfo=tz_shanghai) for day in run_calendar[:-1])
+    timestamps = tuple(datetime.combine(day, time(15), tzinfo=tz_shanghai) for day in calendar[:-1])
 
     complete = np.isfinite(sources[EXECUTION_FIELDS[0]][:, :t_len])
     for name in EXECUTION_FIELDS[1:]:
         complete &= np.isfinite(sources[name][:, :t_len])
     active = (complete & panel.traded_bar[:, :t_len]) if query.accounting == "research" else complete
 
-    prev_close = _ffill_shifted(panel.raw_close[:, :t_len], active)
+    prev_close = previous(panel.raw_close[:, :t_len], active)
     prev_close_mask = np.isfinite(prev_close)
     adv_valid = active & np.isfinite(amount_liquidity[:, :t_len])
-    prev_adv = _ffill_shifted(amount_liquidity[:, :t_len], adv_valid)
+    prev_adv = previous(amount_liquidity[:, :t_len], adv_valid)
     open_adv_mask = active & np.isfinite(prev_adv)
     vol_valid = active & np.isfinite(volume_liquidity[:, :t_len])
-    prev_vol = _ffill_shifted(volume_liquidity[:, :t_len], vol_valid)
+    prev_vol = previous(volume_liquidity[:, :t_len], vol_valid)
     open_vol_mask = active & np.isfinite(prev_vol)
     is_research = query.accounting == "research"
     bf_mask = np.isfinite(panel.back_factor[:, :t_len]) if is_research else None
 
     exec_mats = tuple(sources[name] for name in EXECUTION_FIELDS)
     prepared = []
-    for column, day in enumerate(run_calendar[:-1]):
+    for column, day in enumerate(calendar[:-1]):
         at = timestamps[column]
         active_col = active[:, column]
         exec_cols = tuple(mat[:, column] for mat in exec_mats)
-        fields_view = _ColumnFieldsView(symbols, sym_index, None, query_sources, field_names, column)
+        fields_view = Fields(symbols, sym_index, None, query_sources, field_names, column)
         start_col = max(0, column + 1 - query.history)
-        history_view = _ColumnHistoryView(
+        history_view = History(
             symbols, sym_index, None, query_sources, field_names, timestamps, start_col, column + 1,
         )
-        context = {"next_session": run_calendar[column + 1].isoformat()}
+        context = {"next_session": calendar[column + 1].isoformat()}
         if is_research:
-            context["back_factors"] = _ColumnScalarView(
-                symbols, sym_index, panel.back_factor[:, column], bf_mask[:, column], _as_str,
-            )
+            context["back_factors"] = Column(symbols, sym_index, bf_mask[:, column], panel.back_factor[:, column], str)
         frame = MarketFrame(at, "CN_EQUITY", fields_view, context, history_view)
         prepared.append(HistoryDay(
             day,
             frame,
-            _ColumnBarsView(symbols, sym_index, day, exec_cols, active_col),
-            _ColumnScalarView(symbols, sym_index, prev_close[:, column], prev_close_mask[:, column], _as_float),
-            _ColumnScalarView(symbols, sym_index, panel.raw_open[:, column], active_col, _as_decimal),
-            _ColumnScalarView(symbols, sym_index, panel.raw_close[:, column], active_col, _as_decimal),
-            _ColumnScalarView(symbols, sym_index, prev_adv[:, column], open_adv_mask[:, column], _as_decimal),
-            _ColumnScalarView(symbols, sym_index, amount_liquidity[:, column], adv_valid[:, column], _as_decimal),
+            Bars(symbols, sym_index, active_col, day, exec_cols),
+            Column(symbols, sym_index, prev_close_mask[:, column], prev_close[:, column], float),
+            Column(symbols, sym_index, active_col, panel.raw_open[:, column], _as_decimal),
+            Column(symbols, sym_index, active_col, panel.raw_close[:, column], _as_decimal),
+            Column(symbols, sym_index, open_adv_mask[:, column], prev_adv[:, column], _as_decimal),
+            Column(symbols, sym_index, adv_valid[:, column], amount_liquidity[:, column], _as_decimal),
             calendar[column - 1] if column else date.min,
             account_inputs[day],
-            _ColumnScalarView(symbols, sym_index, prev_vol[:, column], open_vol_mask[:, column], _as_decimal),
+            Column(symbols, sym_index, open_vol_mask[:, column], prev_vol[:, column], _as_decimal),
         ))
     plugin_provenance = None
     if plugins:
@@ -1827,10 +1525,9 @@ def _prepare_dataset(data, query):
         provenance["signal_plugins"] = plugin_provenance
     return Dataset(
         query.dataset, tuple(prepared),
-        {"fees": FeePolicy.from_mapping(policy["policy"]["fees"], policy["source_hash"]),
-         "tax_policy": TaxPolicy.from_mapping(policy["policy"]["tax"], policy["source_hash"])},
+        policies,
         provenance, {**scope, "symbols": tuple(panel.symbols)},
-        tuple(run_calendar), query.fields, query.history,
+        tuple(calendar), query.fields, query.history,
     )
 
 
@@ -1974,29 +1671,18 @@ def _apply_signal_plugins(records, plugins, start, end):
             transformed = []
             for record in records:
                 frames = projection(record, selected_fields)
-                values = []
-                locations = []
-                for symbol, fields in frames.fields.items():
-                    values.append([fields[field] for field in selected_fields])
-                    locations.append((symbol, fields))
-                for symbol, rows in frames.history.items():
-                    for row in rows:
-                        values.append([row.fields[field] for field in selected_fields])
-                        locations.append((symbol, row.fields))
+                rows = [*frames.fields.values(),
+                        *(bar.fields for bars in frames.history.values() for bar in bars)]
+                values = [[row[field] for field in selected_fields] for row in rows]
                 output = iter(scaler.transform(values))
-                fields = {}
-                for symbol, original in locations[:len(frames.fields)]:
+
+                def scaled():
                     result = next(output)
-                    fields[symbol] = {field: float(result[index]) for index, field in enumerate(selected_fields)}
-                history = {}
-                offset = len(frames.fields)
-                for symbol, rows in frames.history.items():
-                    history[symbol] = []
-                    for row in rows:
-                        result = next(output)
-                        history[symbol].append(HistoryBar(
-                            row.at, {field: float(result[index]) for index, field in enumerate(selected_fields)}))
-                    history[symbol] = tuple(history[symbol])
+                    return {field: float(result[i]) for i, field in enumerate(selected_fields)}
+
+                fields = {symbol: scaled() for symbol in frames.fields}
+                history = {symbol: tuple(HistoryBar(bar.at, scaled()) for bar in bars)
+                           for symbol, bars in frames.history.items()}
                 transformed.append(replace(frames, fields=fields, history=history))
             transformed = Adapter.validate(tuple(transformed), fields=selected_fields)
         except Exception as error:

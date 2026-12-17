@@ -1,4 +1,4 @@
-"""Open repairs; compaction and the audit are explicit.
+"""Open checks manifest files; compaction and the audit are explicit.
 
 Opening the store used to read every Parquet part and group every logical key
 of every table. On eighteen million bars that is startup spent under the write
@@ -68,6 +68,28 @@ class CompactionTests(unittest.TestCase):
 
 
 class OpenIsNotAnAuditTests(unittest.TestCase):
+    def test_cloned_catalog_cannot_open_link_to_original_parts(self):
+        from shutil import copy2
+        from protocol import DataError
+
+        with TemporaryDirectory() as root:
+            original = Path(root) / 'original'
+            clone = Path(root) / 'clone'
+            data = build_data(original)
+            data.put_rows('bars', [{'code': 'a'}], keys=('code',), storage='parquet')
+            data.close()
+            (clone / 'data').mkdir(parents=True)
+            copy2(original / 'data/catalog.duckdb', clone / 'data/catalog.duckdb')
+            (clone / 'data/parquet').symlink_to(original / 'data/parquet', target_is_directory=True)
+            with self.assertRaises(DataError) as caught:
+                DataStore(clone)
+            self.assertEqual(caught.exception.code, 'invalid_store')
+            reopened = DataStore(original)
+            try:
+                self.assertEqual(reopened.verify('bars'), 1)
+            finally:
+                reopened.close()
+
     def test_a_drifted_row_count_opens_but_verify_refuses_it(self):
         # A manifest that disagrees with disk is a real fault, but finding it
         # is not what opening is for: the service, the collector and a backtest

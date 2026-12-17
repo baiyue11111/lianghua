@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import pyarrow as pa
+import pyarrow.compute as pc
 from protocol import (DataError, DataQuery, Dataset, Filter, TableDef, TableQuery,
                       TableSelect, TableWrite, validate_facts, _calendar_facts)
 
@@ -115,7 +116,11 @@ def digest(value):
     from storage import canonical
     if isinstance(value, pa.Table):
         hasher = sha256()
-        table = value.combine_chunks() if any(col.num_chunks > 1 for col in value.columns) else value
+        # Arrow IPC includes unused bytes under nulls. Emit fresh null slots so
+        # two scans with identical values have the same evidence hash.
+        columns = [pc.filter(col, pc.true_unless_null(col), null_selection_behavior='emit_null')
+                   if col.null_count else col for col in value.columns]
+        table = pa.Table.from_arrays(columns, schema=value.schema).combine_chunks()
         with pa.ipc.new_stream(pa.PythonFile(_HashSink(hasher), mode='w'), table.schema) as writer:
             writer.write_table(table)
         return hasher.hexdigest()

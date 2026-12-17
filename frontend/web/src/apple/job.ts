@@ -1,5 +1,6 @@
 import {useEffect, useState} from 'react';
 import type {BacktestResult} from '@display/research/port';
+import type {GateStep} from './GatePipeline';
 import {useOperation} from '../interaction/model';
 import {errorMessage, text} from '../shared/format';
 
@@ -8,6 +9,7 @@ export type BacktestJob = {
   trials_done: number; trials_total: number; started_at: string | null;
   finished_at: string | null; error: string | null; code: string | null;
   result: BacktestResult | null;
+  gates?: GateStep[];
 };
 
 type SubmitReply = {job_id: string};

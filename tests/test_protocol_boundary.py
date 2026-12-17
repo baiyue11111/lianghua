@@ -280,9 +280,10 @@ class ProtocolBoundaryTests(unittest.TestCase):
         self.assertEqual(set(operations), {
             "backtest.strategies", "backtest.prepare", "backtest.run",
             "backtest.submit", "backtest.job", "radar.scan", "radar.flow",
-            "radar.intraday", "radar.daily", "radar.vix",
+            "radar.intraday", "radar.daily", "radar.vix", "radar.board",
             "cli.backtest", "cli.predict", "service.info", "paper.report", "paper.advance",
-            "collection.describe", "collection.inspect", "collection.run", "research.runs", "research.run", "research.benchmarks",
+            "paper.selection", "paper.select", "paper.reconcile",
+            "collection.describe", "collection.inspect", "collection.run", "research.runs", "research.run", "research.validation", "research.benchmarks",
             "research.benchmark", "data.research_inputs", "collection.sources", "collection.sync",
             "collection.schedule", "collection.job", "collection.snapshot",
             "collection.evidence",

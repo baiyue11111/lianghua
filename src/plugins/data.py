@@ -15,6 +15,7 @@ import re
 
 import numpy as np
 from core.calculation import AllocationLimits
+from market.columns import Column, forward_fill
 from protocol import Filter, HistoryResult, RegistrationRecord
 
 
@@ -25,34 +26,6 @@ _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 def _dt_us(dt: datetime) -> int:
     delta = dt.astimezone(timezone.utc) - _EPOCH_UTC
     return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
-
-
-def _ffill_matrix(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """Most recent valid observation at or before each column."""
-    n, t = valid.shape
-    out = np.full((n, t), np.nan, dtype=np.float64)
-    if t == 0:
-        return out
-    idx = np.where(valid, np.arange(t, dtype=np.int32)[None, :], -1)
-    np.maximum.accumulate(idx, axis=1, out=idx)
-    has = idx >= 0
-    rows = np.broadcast_to(np.arange(n, dtype=np.int32)[:, None], (n, t))
-    out[has] = values[rows[has], idx[has]]
-    return out
-
-
-def _ffill_shifted_matrix(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """Most recent valid observation strictly before each column."""
-    n, t = valid.shape
-    out = np.full((n, t), np.nan, dtype=np.float64)
-    if t <= 1:
-        return out
-    idx = np.where(valid[:, :-1], np.arange(t - 1, dtype=np.int32)[None, :], -1)
-    np.maximum.accumulate(idx, axis=1, out=idx)
-    has = idx >= 0
-    rows = np.broadcast_to(np.arange(n, dtype=np.int32)[:, None], (n, t - 1))
-    out[:, 1:][has] = values[rows[has], idx[has]]
-    return out
 
 
 def _eval_numeric_matrix(values: np.ndarray, condition: Mapping) -> np.ndarray:
@@ -116,9 +89,7 @@ def _effective(value):
     raise ValueError("market effective date is invalid")
 
 
-def _fact_lookup(fields, fact_rows):
-    index = {}
-    dates = {}
+def _facts(fields, fact_rows):
     seen = set()
     for field, spec in fields.items():
         if spec.get("source") != "facts":
@@ -135,13 +106,18 @@ def _fact_lookup(fields, fact_rows):
                 value = row[spec["column"]]
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"market fact columns are invalid: {field}") from error
-            key = (field, code)
-            records = index.setdefault(key, [])
-            full_identity = (field, code, effective, known)
-            if full_identity in seen:
+            identity = (field, code, effective, known)
+            if identity in seen:
                 raise ValueError(f"duplicate market fact identity: {field}, {code}")
-            seen.add(full_identity)
-            records.append((effective, known, value))
+            seen.add(identity)
+            yield (field, code), effective, known, value
+
+
+def _fact_lookup(fields, fact_rows):
+    index = {}
+    dates = {}
+    for key, effective, known, value in _facts(fields, fact_rows):
+        index.setdefault(key, []).append((effective, known, value))
     for key, records in index.items():
         records.sort(key=lambda item: (item[0], item[1]))
         dates[key] = tuple(item[0] for item in records)
@@ -310,31 +286,9 @@ def _resolve_eligible(market, registry, days, symbols, daily_values,
                 ("code", "column", "effective", "known")):
             raise ValueError("market fact field needs code, value, effective and known columns")
 
-    # Validate fact rows (including duplicate identity check) up front for all
-    # declared fact fields present in fact_rows, matching Adapter.facts semantics.
     fact_by_field_code = {}
-    fact_seen = set()
-    for field_name, spec in fields.items():
-        if spec.get("source") != "facts":
-            continue
-        for row in fact_rows.get(field_name, ()):
-            if not isinstance(row, Mapping):
-                raise ValueError("market fact row is invalid")
-            try:
-                code = row[spec["code"]]
-                if not isinstance(code, str) or not code:
-                    raise ValueError("market fact code is invalid")
-                eff = _effective(row[spec["effective"]])
-                knw = _known_at(row[spec["known"]])
-                val = row[spec["column"]]
-            except (KeyError, TypeError, ValueError) as error:
-                raise ValueError(f"market fact columns are invalid: {field_name}") from error
-            full_id = (field_name, code, eff, knw)
-            if full_id in fact_seen:
-                raise ValueError(f"duplicate market fact identity: {field_name}, {code}")
-            fact_seen.add(full_id)
-            fact_by_field_code.setdefault((field_name, code), []).append(
-                (eff.toordinal(), _dt_us(knw), val))
+    for key, effective, known, value in _facts(fields, fact_rows):
+        fact_by_field_code.setdefault(key, []).append((effective.toordinal(), _dt_us(known), value))
 
     # Validate dict-backed daily_values when provided (non-columnar callers).
     daily_by_field_code = {}
@@ -620,11 +574,10 @@ def _prepare_market(data, query, dataset):
                         raw_mat = np.asarray(src[col][active_rows, :t_len], dtype=np.float64)
                     else:
                         raw_mat = extra_mats[col]
-                    valid = np.isfinite(raw_mat)
-                    columnar_daily[field_name] = (
-                        _ffill_matrix(raw_mat, valid),
-                        _ffill_shifted_matrix(raw_mat, valid),
-                    )
+                    closes = forward_fill(raw_mat, np.isfinite(raw_mat))
+                    opens = np.full_like(closes, np.nan)
+                    opens[:, 1:] = closes[:, :-1]
+                    columnar_daily[field_name] = closes, opens
         if not columnar_daily:
             tz = ZoneInfo(entry["timezone"])
             close_t = time.fromisoformat(entry["session_close"])
@@ -950,7 +903,8 @@ class Adapter:
         if missing not in {"reject", "allow"}:
             raise ValueError("missing must be reject or allow")
         expected_symbols = tuple(frames[0].fields) if symbols is None else tuple(symbols)
-        if not expected_symbols or len(set(expected_symbols)) != len(expected_symbols):
+        expected_set = set(expected_symbols)
+        if not expected_symbols or len(expected_set) != len(expected_symbols):
             raise ValueError("symbols must be an ordered unique nonempty tuple")
         required_fields = None if fields is None else tuple(fields)
         if required_fields is not None and len(set(required_fields)) != len(required_fields):
@@ -980,10 +934,11 @@ class Adapter:
             actual_symbols = tuple(frame.fields)
             if missing == "reject" and actual_symbols != expected_symbols:
                 raise ValueError("frame symbol identity/order changed")
+            actual_set = set(actual_symbols)
             if missing == "allow":
-                if any(symbol not in expected_symbols for symbol in actual_symbols):
+                if not actual_set <= expected_set:
                     raise ValueError("frame contains an undeclared symbol")
-                if tuple(symbol for symbol in expected_symbols if symbol in actual_symbols) != actual_symbols:
+                if tuple(symbol for symbol in expected_symbols if symbol in actual_set) != actual_symbols:
                     raise ValueError("frame symbol order changed")
             for symbol in actual_symbols:
                 values = frame.fields[symbol]
@@ -1001,7 +956,7 @@ class Adapter:
                     row_fields = check_fields if required_fields is not None else tuple(values)
                     check_values(row.fields, row_fields, f"{symbol} history",
                                  exact=missing == "reject" or required_fields is None)
-            extra_history = set(frame.history) - set(actual_symbols)
+            extra_history = set(frame.history) - actual_set
             if extra_history:
                 raise ValueError("history contains an undeclared symbol")
         return frames
@@ -1093,72 +1048,38 @@ class Adapter:
             cutoff = cutoff_for(frame)
             if frame.at > cutoff or any(row.at > cutoff for rows in frame.history.values() for row in rows):
                 raise ValueError("frame or history is later than as_of")
-        if basis == "raw":
-            return tuple(
-                replace(
-                    frame,
-                    context={
-                        **frame.context,
-                        "price_basis": basis,
-                        "as_of": as_of.isoformat(),
-                        "adjustment_anchor": anchor,
-                        "adjustment_direction": "raw_to_target",
-                    },
-                )
-                for frame in frames
-            )
+        price_fields = {"open", "high", "low", "close", "price"}
+
+        def adjust_row(symbol, at, row, label):
+            if (symbol, at) not in factors:
+                raise ValueError(f"missing adjustment factor: {symbol}")
+            factor = cls._factor(factors[symbol, at], symbol, anchor, as_of, at)
+            values = dict(row)
+            for field, value in row.items():
+                if value is None:
+                    continue
+                if field == volume_field:
+                    values[field] = float(value) / factor
+                elif field in price_fields:
+                    values[field] = float(value) * factor
+                else:
+                    continue
+                if not np.isfinite(values[field]):
+                    raise ValueError(f"adjusted {label}value is not finite: {symbol}")
+            return values
+
         output = []
         for frame in frames:
-            fields = {}
-            for symbol, values in frame.fields.items():
-                if (symbol, frame.at) not in factors:
-                    raise ValueError(f"missing adjustment factor: {symbol}")
-                factor = cls._factor(factors[(symbol, frame.at)], symbol, anchor, as_of, frame.at)
-                try:
-                    with np.errstate(over="raise", invalid="raise", divide="raise"):
-                        adjusted = dict(values)
-                        for field, value in values.items():
-                            if value is None:
-                                continue
-                            if field == volume_field:
-                                adjusted[field] = float(value) / factor
-                            elif field in {"open", "high", "low", "close", "price"}:
-                                adjusted[field] = float(value) * factor
-                            if field in {volume_field, "open", "high", "low", "close", "price"} and not np.isfinite(adjusted[field]):
-                                raise ValueError(f"adjusted value is not finite: {symbol}")
-                except FloatingPointError as error:
-                    raise ValueError(f"adjusted value is not finite: {symbol}") from error
-                fields[symbol] = adjusted
-            history = {}
-            for symbol, rows in frame.history.items():
-                adjusted_rows = []
-                for row in rows:
-                    if (symbol, row.at) not in factors:
-                        raise ValueError(f"missing adjustment factor: {symbol}")
-                    factor = cls._factor(factors[(symbol, row.at)], symbol, anchor, as_of, row.at)
-                    try:
-                        with np.errstate(over="raise", invalid="raise", divide="raise"):
-                            values = dict(row.fields)
-                            for field, value in row.fields.items():
-                                if value is None:
-                                    continue
-                                if field == volume_field:
-                                    values[field] = float(value) / factor
-                                elif field in {"open", "high", "low", "close", "price"}:
-                                    values[field] = float(value) * factor
-                                if field in {volume_field, "open", "high", "low", "close", "price"} and not np.isfinite(values[field]):
-                                    raise ValueError(f"adjusted history value is not finite: {symbol}")
-                    except FloatingPointError as error:
-                        raise ValueError(f"adjusted history value is not finite: {symbol}") from error
-                    adjusted_rows.append(HistoryBar(row.at, values))
-                history[symbol] = tuple(adjusted_rows)
-            context = {
-                **frame.context,
-                "price_basis": basis,
-                "as_of": as_of.isoformat(),
-                "adjustment_anchor": anchor,
-                "adjustment_direction": "raw_to_target",
-            }
+            context = {**frame.context, "price_basis": basis, "as_of": as_of.isoformat(),
+                       "adjustment_anchor": anchor, "adjustment_direction": "raw_to_target"}
+            if basis == "raw":
+                output.append(replace(frame, context=context))
+                continue
+            fields = {symbol: adjust_row(symbol, frame.at, row, "")
+                      for symbol, row in frame.fields.items()}
+            history = {symbol: tuple(HistoryBar(bar.at, adjust_row(symbol, bar.at, bar.fields, "history "))
+                                     for bar in bars)
+                       for symbol, bars in frame.history.items()}
             output.append(replace(frame, fields=fields, context=context, history=history))
         return tuple(output)
 
@@ -1231,7 +1152,6 @@ class Settlement:
 
     @classmethod
     def resolve(cls, *, limits=None, execution=None, accounting='account'):
-        from core.calculation import AllocationLimits
         from protocol import _limits, validate_execution
 
         if accounting not in {'account','research'}:
@@ -1279,7 +1199,7 @@ class Settlement:
     def __init__(self, initial_cash, fees, tax_policy, *, limits=None, execution=None,
                  accounting='account', delisting_haircut=None, delistings=None):
         from core.calculation import (AccountExecutionSession, AccountLedger,
-                                      AccountDistributionLedger, AllocationLimits, TradeRules)
+                                      AccountDistributionLedger, TradeRules)
 
         limits, execution = self.resolve(limits=limits, execution=execution,accounting=accounting)
 
@@ -1576,6 +1496,36 @@ class ResearchBook:
         self.realized=Decimal(0)
         self.frames,self.targets,self.allocations,self.orders,self.fills,self.points,self.holdings=[],[],[],[],[],[],[]
 
+        # Only newly selected securities can lack a prior mark during a suspension.
+        self._prices = []
+        self._amounts = []
+
+    @staticmethod
+    def _check_factors(factors, opening, closing):
+        error = 'research adjustment factors must be finite and positive'
+        if isinstance(factors, Column):
+            values = factors.data[factors.mask]
+            if not np.isfinite(values).all() or (values <= 0).any():
+                raise ValueError(error)
+        else:
+            for value in factors.values():
+                factor = Decimal(value)
+                if not factor.is_finite() or factor <= 0:
+                    raise ValueError(error)
+        for prices in (opening, closing):
+            if isinstance(prices, Column) and isinstance(factors, Column) and prices.index is factors.index:
+                missing = prices.mask & ~factors.mask
+                if missing.any():
+                    raise KeyError(prices.symbols[missing.argmax()])
+            else:
+                for symbol in prices:
+                    if symbol not in factors:
+                        raise KeyError(symbol)
+
+    def _mark(self, symbol, price, factor):
+        self.raw[symbol] = price
+        self.marks[symbol] = price * factor
+
     def apply(self,record,following,trade_start=None):
         from dataclasses import replace
         from core.calculation import AccountPoint,OpeningRiskSnapshot
@@ -1584,13 +1534,26 @@ class ResearchBook:
             raise ValueError('research sessions require one chronological apply/plan pair')
         if record.registrations:
             raise ValueError('research data must not include account distributions')
-        factors={s:Decimal(v) for s,v in record.frame.context['back_factors'].items()}
-        if any(not v.is_finite() or v<=0 for v in factors.values()):
-            raise ValueError('research adjustment factors must be finite and positive')
+        source = record.frame.context['back_factors']
+        self._check_factors(source, record.opening_marks, record.closing_marks)
+        self._prices.append((record.opening_marks, source))
+        self._amounts.append(record.opening_amount20)
+        tracked = self.units.keys() | self.pending_symbols
+        factors = {s: Decimal(source[s]) for s in tracked if s in source}
         self.factors.update(factors)
-        self.liquidity.update(record.opening_amount20)
-        self.raw.update(record.opening_marks)
-        self.marks.update({s:p*factors[s] for s,p in record.opening_marks.items()})
+        for symbol in tracked:
+            if symbol in record.opening_marks:
+                self._mark(symbol, record.opening_marks[symbol], factors[symbol])
+            elif symbol not in self.units and not any(w.symbol == symbol for w in self.writeoffs):
+                for prices, prior in reversed(self._prices):
+                    if symbol in prices:
+                        self._mark(symbol, prices[symbol], Decimal(prior[symbol]))
+                        break
+        for symbol in self.pending_symbols:
+            for amounts in reversed(self._amounts):
+                if symbol in amounts:
+                    self.liquidity[symbol] = amounts[symbol]
+                    break
         self._write_off(record.trade_date)
         if self.target is not None:
             equity=self.cash+sum((u*self.marks[s] for s,u in self.units.items()),Decimal(0))
@@ -1665,8 +1628,10 @@ class ResearchBook:
             self.pending_symbols=unfinished
             if not self.pending_symbols:
                 self.target=None
-        self.raw.update(record.closing_marks)
-        self.marks.update({s:p*factors[s] for s,p in record.closing_marks.items()})
+        self._prices.append((record.closing_marks, source))
+        for symbol in self.units:
+            if symbol in record.closing_marks:
+                self._mark(symbol, record.closing_marks[symbol], factors[symbol])
         value=sum((u*self.marks[s] for s,u in self.units.items()),Decimal(0))
         point=AccountPoint(record.trade_date,self.cash,value,Decimal(0),Decimal(0),self.cash+value,
             self.realized,value-sum(self.basis.values(),Decimal(0)),Decimal(0))

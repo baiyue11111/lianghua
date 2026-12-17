@@ -170,6 +170,11 @@ class MarketFactTests(unittest.TestCase):
             coverage = methods.coverage(source, {**request, 'codes': ['sh.600000']})
             self.assertFalse(coverage['complete'])
             self.assertEqual(coverage['unknown'], ['sh.600000'])
+            for provider in (SOURCE, source):
+                actual = methods.check_codes(provider, request)
+                for code in request['codes']:
+                    single = {**request, 'codes': [code]}
+                    self.assertEqual(actual[code], methods.inspect(provider, single)['coverage'])
 
     def test_dividend_partial_response_preserves_existing_observations(self):
         with tempfile.TemporaryDirectory() as folder:

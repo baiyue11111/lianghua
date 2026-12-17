@@ -9,6 +9,7 @@ import {day, errorMessage, number, percent, text} from '../shared/format';
 import {go, DEFAULT_LIST} from '../app/router';
 import {ARCHIVE_QUERY} from './queries';
 import {Card, Empty, KV, Metric, Notice, PageHead, Tag} from './ui';
+import {GatePipeline} from './GatePipeline';
 import {summary} from './summary';
 
 const TARGET = 'apple:run:backtest';
@@ -53,6 +54,8 @@ export default function Run({module: picked}: {module: string}) {
   const job = execute.job;
   const progress = job?.trials_total
     ? `回测运行中：第 ${job.trials_done}/${job.trials_total} 次试验`
+    : job?.phase === 'gates_pre' ? '正在执行前置门禁…'
+    : job?.phase === 'gates_post' ? '回测完成，正在执行后置过拟合与稳定性门禁…'
     : job ? (job.phase === 'search' ? '回测运行中：参数搜索' : '回测运行中…') : '已提交，等待后端开始…';
 
   function submitRun(event: FormEvent) {
@@ -162,6 +165,11 @@ export default function Run({module: picked}: {module: string}) {
       <div className="grid" style={{gap: 18}}>
         <Card title="运行与对比">
           {execute.error && <Notice tone="error">{execute.error}</Notice>}
+          {!!job?.gates?.length && (
+            <div style={{marginBottom: 14}}>
+              <GatePipeline steps={job.gates} running={execute.status === 'pending'} />
+            </div>
+          )}
           {!execute.value ? <Empty busy={execute.status === 'pending'}>
             {execute.status === 'pending' ? progress : '运行后在这里查看结果与对比结论'}
           </Empty> : <>

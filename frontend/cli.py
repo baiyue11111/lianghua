@@ -105,7 +105,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(values)
     try:
         if args.paper is not None:
-            return run_paper(args.paper.resolve())
+            target = "auto" if str(args.paper) == "auto" else args.paper.resolve()
+            return run_paper(target)
         if (args.predict is None) != (args.account is None):
             parser.error('--predict and --account must be used together')
         if args.collect is None and any(getattr(args, name) is not None for name in ('data', 'codes', 'fields', 'start', 'end')):

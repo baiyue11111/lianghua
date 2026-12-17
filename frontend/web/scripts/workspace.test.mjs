@@ -533,3 +533,31 @@ test('paper execution diagnostics separate quote delay, receipt delay and order 
    assert.ok(html.includes(label),label);
  }finally{go({name:'market'});f.core.dispose()}
 });
+
+test('radar uses the latest daily date and full intraday basket even on a quiet day',async()=>{
+ const day='2026-12-16', prior='2026-12-15';
+ const daily={date:day,verdict:'clear',funds:[],reason:'日线未放量',active_count:0,scored:12,total_amount:0};
+ const f=fixture({
+  'radar.flow':{state:'signal',as_of:'2026-12-04',watermark:day,items:[]},
+  'radar.daily':{state:'clear',watermark:day,days:[daily,{...daily,date:prior}]},
+  'radar.intraday':{date:day,state:'signal',signal:true,burst_count:6,scored_count:12,items:[]}
+ });
+ try{
+  go({name:'radar'});
+  await f.read('apple:radar:flow','radar.flow');
+  await f.read('apple:radar:intraday:'+day,'radar.intraday',{day});
+  assert.match(f.render().html,/6\/12 只集中成交/);
+  await f.read('apple:radar:daily','radar.daily',{days:40});
+  go({name:'radarTarget',target:'daily'});
+  const list=f.render().html.replaceAll('<!-- -->','');
+  assert.match(list,/6\/12/);
+  assert.match(list,/分时未扫描/);
+  go({name:'radarTarget',target:day});
+  const detail=f.render();
+  assert.match(detail.html,/达到分时门槛/);
+  assert.doesNotMatch(detail.html,/无信号/);
+  find(detail,'重新扫描分时').onClick();
+  await settle();
+  assert.deepEqual(f.calls.at(-1),{operation:'radar.intraday',data:{day}});
+ }finally{go({name:'market'});f.core.dispose()}
+});

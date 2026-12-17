@@ -33,6 +33,58 @@ class PaperLedgerTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
+    def test_resume_stops_after_close_comparison_and_next_plan(self):
+        from datetime import datetime
+        now = datetime.fromisoformat("2026-12-10T21:00:00+08:00")
+        old = {"at": "2026-12-09"}
+        plan = {"as_of": old["at"], "next_session": "2026-12-10"}
+        book = {"rows": [old], "session": {"at": plan["next_session"]}}
+        self.assertIsNone(paper.due_close(book, now.replace(hour=10)))
+        self.assertEqual(paper.due_close(book, now), "2026-12-10")
+        book.pop("session")
+        book["plan"] = plan
+        self.assertEqual(paper.due_close(book, now.replace(day=11)), "2026-12-10")
+        book.pop("plan")
+        row = {"at": "2026-12-10", "source": "sina_best_quote",
+               "executed_plan": {**plan, "submission": {"orders": []}}}
+        book["rows"].append(row)
+        self.assertEqual(paper.due_close(book, now), row["at"])
+        book["plan"] = {"as_of": row["at"], "next_session": "2026-12-11"}
+        self.assertEqual(paper.due_close(book, now), row["at"])
+        row["backtest"] = {"quantity": 0}
+        self.assertIsNone(paper.due_close(book, now))
+        self.assertIsNone(paper.due_close({"rows": []}, now))
+
+    def test_watcher_resumes_a_closed_session_once_at_login(self):
+        from datetime import datetime
+        from threading import RLock
+        from unittest.mock import Mock, patch
+        from backend import CommandPort
+        port = CommandPort.__new__(CommandPort)
+        port._root = self.root.resolve()
+        port._paper_lock = RLock()
+        port._stop_console = Mock()
+        port._stop_console.wait.side_effect = [False, False, True]
+        port._paper_execute_open = Mock()
+        self.record(start="2026-12-09", last_at="2026-12-09",
+                    equity=points(("2026-12-09", 1_000_000.0)))
+        plan = {"as_of": "2026-12-09", "next_session": "2026-12-10", "orders": []}
+        paper.save_plan(self.root, plan)
+
+        def settle(config, day):
+            self.assertEqual(config, port._root / "a.json")
+            self.assertEqual(day, plan["next_session"])
+            paper.close_observed(self.root, paper.report(self.root), day, {})
+            paper.save_plan(self.root, {"as_of": day, "next_session": "2026-12-11", "orders": []})
+
+        port._advance_account = Mock(side_effect=settle)
+        with patch("backend.datetime") as clock, patch("backend.time.monotonic", side_effect=[0, 0, 61, 61]):
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T21:00:00+08:00")
+            port._watch_paper()
+        port._advance_account.assert_called_once()
+        port._paper_execute_open.assert_not_called()
+        self.assertEqual(len(paper.report(self.root)["rows"]), 2)
+
     def record(self, **overrides):
         values = {"config": "a.json", "strategy": "s", "start": "2026-12-02",
                   "run_id": "r1", "last_at": "2026-12-02", "final_equity": 1_000_000.0,
@@ -461,6 +513,32 @@ class PaperLedgerTest(unittest.TestCase):
         self.assertFalse(_market_excludes_st({
             "market": {"scope": "CN_A_SH_SZ", "filters": [{"field": "isST", "op": "eq", "value": 1}]},
         }))
+
+    def test_hold_only_catchup_after_strategy_switch(self):
+        from datetime import datetime
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paper.record(
+                root, config="configs/s1.json", strategy="s1", start="2026-12-15", run_id="r1",
+                last_at="2026-12-15", final_equity=1_000_000.0, initial_cash=1_000_000.0,
+                equity=points(("2026-12-15", 1_000_000.0)),
+                trades=[{"trade_date": "2026-12-15", "symbol": "sh.600000", "side": "buy",
+                         "shares": 1000, "price": 10.0, "gross_amount": 10000.0}],
+            )
+            paper.switch_selection(root, [{"module": "plugins.strategies.s2", "config": "configs/s2.json"}])
+            book = paper.report(root)
+            self.assertIsNone(book["plan"])
+            # Same-day evening: still due on 12-15 to build 12-16 plan
+            self.assertEqual(paper.due_close(book, datetime.fromisoformat("2026-12-15T20:00:00+08:00")), "2026-12-15")
+            # Next-day intraday after 09:25: wait calmly for close
+            self.assertIsNone(paper.due_close(book, datetime.fromisoformat("2026-12-16T11:00:00+08:00")))
+            # Next-day post-close >= 16:30: settle 12-16 hold-only
+            self.assertEqual(paper.due_close(book, datetime.fromisoformat("2026-12-16T23:30:00+08:00")), "2026-12-16")
+            paper.close_observed(root, book, "2026-12-16", {"sh.600000": 11.0}, allow_hold_only=True)
+            after = paper.report(root)
+            self.assertEqual(after["today"]["at"], "2026-12-16")
+            self.assertEqual(after["rows"][-1]["source"], "hold_only")
+            self.assertEqual(after["today"]["equity"], 990_000.0 + 1000 * 11.0)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Radar comparisons use independent sessions and actual observation times."""
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -342,31 +343,27 @@ class RadarVixTests(unittest.TestCase):
 
     @staticmethod
     def _series(high=False):
-        from datetime import date, timedelta
-
         values = [14.0 + (i % 7) * 0.2 for i in range(260)]
         values[-1] = 38.0 if high else 13.5
-        start = date(2025, 11, 10)
+        start = datetime.now(ZoneInfo('America/New_York')).date() - timedelta(days=len(values) - 1)
         return 'observation_date,VIXCLS\n' + ''.join(
             f'{(start + timedelta(days=i)).isoformat()},{value:.2f}\n'
             for i, value in enumerate(values))
 
     def _radar(self, csv):
-        radar = Radar.__new__(Radar)
-        radar._vix_cache = None
+        radar = Radar(None)
+        self.addCleanup(radar.close)
         calls = []
 
-        def transport(_url):
-            calls.append(_url)
-            return csv
+        def transport(url, *, parser, **options):
+            calls.append(url)
+            return parser(csv)
 
         return radar, calls, transport
 
     def test_vix_scores_percentile_and_caches_for_the_day(self):
-        from collect.methods import FredSeries
-
         radar, calls, transport = self._radar(self._series(high=True))
-        with patch.object(FredSeries, 'get', staticmethod(transport)):
+        with patch.object(radar.macro, '_http_get', side_effect=transport):
             first = radar._vix()
             second = radar._vix()
         self.assertEqual(len(calls), 1)  # one public fetch per process day
@@ -379,18 +376,16 @@ class RadarVixTests(unittest.TestCase):
         self.assertEqual(second, first)
 
     def test_vix_quiet_day_and_provider_failure(self):
-        from collect.methods import FredSeries
-
         radar, _, transport = self._radar(self._series())
-        with patch.object(FredSeries, 'get', staticmethod(transport)):
+        with patch.object(radar.macro, '_http_get', side_effect=transport):
             quiet = radar._vix()
         self.assertEqual(quiet['regime'], '低波动')
         self.assertEqual(quiet['state'], 'clear')
 
         broken, _, _ = self._radar('')
-        def fail(_url):
+        def fail(*args, **kwargs):
             raise OSError('offline')
-        with patch.object(FredSeries, 'get', staticmethod(fail)):
+        with patch.object(broken.macro, '_http_get', side_effect=fail):
             result = broken._vix()
         self.assertEqual(result['state'], 'unavailable')
         self.assertEqual(result['days'], [])
@@ -474,3 +469,264 @@ class RadarIntradayTests(unittest.TestCase):
             mocked.assert_called_with(day='2026-11-27', codes=['f0'])
         with self.assertRaises(ValueError):
             radar.handle('radar.intraday', {'q': 'x'})
+
+    def test_vix_failure_does_not_poison_day_cache(self):
+        radar, calls, ok_transport = RadarVixTests._radar(self, RadarVixTests._series())
+        with patch.object(radar.macro, '_http_get', side_effect=OSError('down')):
+            failed = radar._vix()
+        self.assertEqual(failed['state'], 'unavailable')
+        # Simulate TTL expiry: must retry and recover on the same day.
+        radar._vix_cache = (radar._vix_cache[0] - 120.0, radar._vix_cache[1])
+        with patch.object(radar.macro, '_http_get', side_effect=ok_transport):
+            recovered = radar._vix()
+        self.assertEqual(recovered['state'], 'clear')
+        self.assertEqual(len(calls), 1)
+
+    def test_intraday_cache_isolates_codes_and_does_not_lock_unavailable(self):
+        from collect import intraday
+
+        calls = []
+
+        class FakeBaostock:
+            def __init__(self, config):
+                pass
+
+            def collect(self, request):
+                calls.append(tuple(request['codes']))
+                if len(calls) == 1:
+                    return {'records': [], 'raw': []}  # mid-session / empty
+                return {'records': [
+                    {'code': c, 'amount': 1.0, 'time': f'2026112709{i:02d}000000'}
+                    for c in request['codes'] for i in range(48)
+                ], 'raw': []}
+
+        radar = Radar.__new__(Radar)
+        radar._intraday_cache = {}
+        with patch('collect.methods.BaostockDaily', FakeBaostock), \
+             patch.object(intraday, 'WATCHLIST', ('f0', 'f1')):
+            first = radar._intraday(day='2026-11-27', codes=['f0'])
+            self.assertEqual(first['state'], 'unavailable')
+            # Expire short failure TTL and re-query with full basket: must not reuse partial/failed cache.
+            for k, (exp, v) in list(radar._intraday_cache.items()):
+                radar._intraday_cache[k] = (exp - 120.0, v)
+            second = radar._intraday(day='2026-11-27', codes=['f0', 'f1'])
+            self.assertEqual(second['state'], 'clear')
+            self.assertEqual(second['scored_count'], 2)
+            self.assertEqual(calls, [('f0',), ('f0', 'f1')])
+
+    def test_batch_runs_independent_operations_concurrently(self):
+        import time as _time
+
+        radar = Radar.__new__(Radar)
+        radar._pool = None
+        with patch.object(radar, 'handle', side_effect=lambda op, val: (_time.sleep(0.05), (op, val))[1]):
+            t0 = _time.perf_counter()
+            out = radar.batch([('radar.flow', {}), ('radar.vix', {}), ('radar.scan', {}), ('radar.daily', {})])
+            elapsed = _time.perf_counter() - t0
+        self.assertEqual([op for op, _ in out], ['radar.flow', 'radar.vix', 'radar.scan', 'radar.daily'])
+        self.assertLess(elapsed, 0.18)
+
+    def test_quote_source_parks_outside_trading_hours(self):
+        from collect.core import Collect
+        from collect.methods import Methods
+        from collect.sources import Sources
+
+        with TemporaryDirectory() as folder, closing(build_data(Path(folder))) as data:
+            data.save_calendar('cn_a', {'sessions': ['2026-12-09', '2026-12-10'],
+                                        'coverage': [{'start': '2026-12-09', 'end': '2026-12-10'}]})
+            data.update_registry(lambda _: {
+                'sources': [{'id': 'etf_quotes', 'name': 'ETF Quotes', 'method': 'fixture',
+                             'data_type': 'quotes', 'frequency': 'snapshot', 'defaults': {}}],
+                'markets': [{'scope': 'CN_A', 'name': 'A股', 'calendar': 'calendar:cn_a',
+                             'timezone': 'Asia/Shanghai', 'session_open': '09:30', 'session_close': '15:00'}],
+                'radars': [{'id': 'turnover', 'source': 'etf_quotes', 'calendar': 'calendar:cn_a',
+                            'timezone': 'Asia/Shanghai'}],
+            })
+            collect = Collect(Sources(data), Methods(data))
+            try:
+                calls = []
+                collect.methods.handlers['fixture'] = lambda *_: (calls.append(1), {'records': [], 'raw': [], 'scope': {}})[1]
+                after_close = datetime(2026, 12, 9, 20, 30, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+                with patch('collect.core.time.time', return_value=after_close - 60):
+                    sched = collect.schedule('etf_quotes', {'enabled': True, 'interval_seconds': 60})
+                collect._tick_source(sched, after_close)
+                self.assertEqual(calls, [])  # no provider hit after close
+                parked = collect._state('collection_schedules', 'etf_quotes')
+                expected_open = datetime(2026, 12, 10, 9, 20, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+                self.assertEqual(parked['next_at'], expected_open)
+            finally:
+                collect.close()
+
+    def test_vix_parses_cboe_csv_detects_lag_and_supports_force_refresh(self):
+        from radar import _ny_vix_window, _parse_vix_csv
+
+        cboe_csv = 'DATE,OPEN,HIGH,LOW,CLOSE\n12/07/2026,14.1,15.0,13.8,14.25\n12/08/2026,14.3,16.2,14.0,15.80\n'
+        pts = _parse_vix_csv(cboe_csv)
+        self.assertEqual(pts, [('2026-12-07', 14.25), ('2026-12-08', 15.80)])
+
+        # 2026-12-09 21:12 +08:00 == 2026-12-09 08:12 EST -> expected settled session is 2026-12-08.
+        now_utc = datetime(2026, 12, 9, 13, 12, tzinfo=timezone.utc)
+        expected, next_settle = _ny_vix_window(now_utc)
+        self.assertEqual(expected, '2026-12-08')
+        self.assertGreater(next_settle, now_utc.timestamp())
+
+        calls = []
+        payloads = [
+            'observation_date,VIXCLS\n2026-12-07,14.25\n',
+            cboe_csv,
+        ]
+
+        def transport(url, *, parser, **options):
+            calls.append(url)
+            return parser(payloads[0 if len(calls) <= 2 else 1])
+
+        radar = Radar(None)
+        self.addCleanup(radar.close)
+        with patch.object(radar.macro, '_http_get', side_effect=transport), \
+             patch('radar.datetime') as clock:
+            clock.now.return_value = now_utc
+            clock.combine.side_effect = datetime.combine
+            first = radar.handle('radar.vix', {})
+            self.assertEqual(first['as_of'], '2026-12-07')
+            self.assertEqual(first['expected_as_of'], '2026-12-08')
+            self.assertTrue(first['lagging'])
+            # Lagging result must NOT be locked until next US close; force=True refreshes immediately.
+            refreshed = radar.handle('radar.vix', {'force': True})
+            self.assertEqual(refreshed['as_of'], '2026-12-08')
+            self.assertFalse(refreshed['lagging'])
+            self.assertEqual(len(calls), 3)
+            self.assertIn('VIXCLS', calls[1])
+
+    def test_macro_board_unifies_stress_fed_polymarket_and_china_pulse(self):
+        import json as _json
+        from collect.macro import compute_net_liquidity, parse_polymarket_events, parse_yahoo_chart
+
+        # 1. Exact FRED Net Liquidity unit conversion: WALCL & WTREGEN (Millions), RRP (Billions) -> Trillions
+        nl = compute_net_liquidity([('2026-12-04', 7_000_000.0)], [('2026-12-04', 800_000.0)], [('2026-12-04', 200.0)])
+        self.assertEqual(len(nl), 1)
+        self.assertAlmostEqual(nl[0][1], 6.0, places=6)
+
+        # 2. Yahoo ^MOVE chart JSON parser
+        yahoo = {'chart': {'result': [{'timestamp': [1796601600, 1796688000],
+                                       'indicators': {'quote': [{'close': [102.5, 118.4]}]}}]}}
+        self.assertEqual(len(parse_yahoo_chart(yahoo)), 2)
+
+        # 3. Polymarket macro filter & stringified outcomePrices parser
+        poly = [
+            {'title': 'Will the Fed cut rates in December?', 'slug': 'fed-dec', 'volume24hr': 500000,
+             'markets': [{'question': 'Fed cuts 25bps in Dec?', 'outcomes': '["Yes","No"]',
+                          'outcomePrices': '["0.72","0.28"]', 'oneDayPriceChange': 0.11, 'volume24hr': 500000}]},
+            {'title': 'Who wins local sports match?', 'slug': 'sports', 'volume24hr': 999999,
+             'markets': [{'question': 'Team A wins?', 'outcomes': '["Yes","No"]',
+                          'outcomePrices': '["0.50","0.50"]', 'oneDayPriceChange': 0.20, 'volume24hr': 999999}]},
+        ]
+        ev = parse_polymarket_events(poly)
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]['prob'], 0.72)
+        self.assertEqual(ev[0]['change_24h'], 0.11)
+
+        # 4. End-to-end radar.board with local cn_a breadth + xinwenlianbo + mocked external feeds
+        with TemporaryDirectory() as folder, closing(build_data(Path(folder))) as data:
+            data.update_registry(lambda _: {'sources': [{'id': 'daily', 'storage_id': 'cn_a'}], 'radars': []})
+            days = [f'2026-11-{d:02d}' for d in range(1, 26)]
+            bars = [{'code': f'sh.60000{i}', 'date': day, 'close': 10.0 + idx * 0.1, 'amount': 1e8 * (i + 1)}
+                    for i in range(5) for idx, day in enumerate(days)]
+            data.put_rows('cn_a_bars', bars, keys=('code', 'date'))
+            data.bind('cn_a', 'bars', 'lake:cn_a_bars')
+            news_dir = Path(folder) / 'data' / 'source' / 'xinwenlianbo'
+            news_dir.mkdir(parents=True, exist_ok=True)
+            (news_dir / 'records.json').write_text(_json.dumps({'records': [{
+                'date': '2026-12-08', 'url': 'https://cn.govopendata.com/xinwenlianbo/20261208/',
+                'articles': [{'seq': 1, 'headline': '大力发展新质生产力与人工智能', 'content': '推进科技创新与扩大内需'}],
+            }]}), encoding='utf-8')
+            radar = Radar(data)
+            try:
+                def fake_http(url, *, parser, **options):
+                    if 'polymarket' in url:
+                        return parser(poly)
+                    if 'yahoo' in url:
+                        return parser(yahoo)
+                    if 'xinwenlianbo' in url:
+                        html = ('<article class="content-section"><h2>央行实施适度宽松货币政策</h2>'
+                                '<div class="content-body"><p>保持流动性充裕，促进资本市场稳定发展。</p></div></article>'
+                                '<article class="content-section"><h2>全国秋粮收购进展顺利</h2>'
+                                '<div class="content-body"><p>各地稳步推进粮食收储工作。</p></div></article>')
+                        return parser(html)
+                    return parser('observation_date,VIXCLS\n2026-12-07,18.0\n2026-12-08,21.5\n')
+                with patch.object(radar.macro, '_http_get', side_effect=fake_http):
+                    board = radar.handle('radar.board', {})
+                self.assertEqual(board['ids'], ['global_stress', 'fed_liquidity', 'polymarket', 'china_pulse'])
+                by_id = {c['id']: c for c in board['cards']}
+                self.assertEqual(len(by_id['global_stress']['metrics']), 3)
+                self.assertEqual(len(by_id['fed_liquidity']['metrics']), 5)
+                self.assertEqual(by_id['polymarket']['state'], 'signal')
+                self.assertTrue(by_id['china_pulse']['metrics'][0]['available'])
+                self.assertGreaterEqual(len(by_id['china_pulse']['events']), 2)
+                single = radar.handle('radar.board', {'id': 'polymarket'})
+                self.assertEqual(len(single['cards']), 1)
+                with self.assertRaises(ValueError):
+                    radar.handle('radar.board', {'id': 'unknown'})
+            finally:
+                radar.close()
+
+
+class FedRadarTests(unittest.TestCase):
+    def test_fred_uses_collection_transport_and_only_validates_the_same_url(self):
+        from collect.methods import DEFAULT_TIMEOUT, session
+        from collect.macro import MacroRadar
+        from requests import Response
+
+        radar = MacroRadar(None)
+        csv = Response()
+        csv.status_code = 200
+        csv._content = b'observation_date,NFCI\n2026-12-04,-0.422\n'
+        csv.headers['Last-Modified'] = 'Wed, 09 Dec 2026 15:58:28 GMT'
+        unchanged = Response()
+        unchanged.status_code = 304
+        with patch.object(session(), 'get', side_effect=[csv, unchanged, csv]) as get:
+            for day in (11, 11, 12):
+                points = radar._fred_series('NFCI', datetime(2026, 12, day).date())
+                self.assertEqual(points, [('2026-12-04', -0.422)])
+        self.assertEqual([call.kwargs for call in get.call_args_list], [
+            {'headers': headers, 'timeout': DEFAULT_TIMEOUT} for headers in (
+                {}, {'If-Modified-Since': csv.headers['Last-Modified']}, {})])
+        self.assertEqual(len(radar._http_cache), 1)
+
+    def test_one_feed_down_preserves_other_metrics_and_retries(self):
+        from collect.macro import MacroRadar, _FAIL_TTL
+        from urllib.parse import parse_qs, urlsplit
+
+        radar = MacroRadar(None)
+        def fetch(url, *, parser, **options):
+            series = parse_qs(urlsplit(url).query)['id'][0]
+            if series == 'WALCL':
+                raise TimeoutError('offline')
+            return parser(f'observation_date,{series}\n2026-12-11,1\n')
+
+        with patch.object(radar, '_http_get', side_effect=fetch), self.assertLogs('collect.macro'):
+            expiry, card = radar._fed_liquidity(NOW)
+        self.assertEqual([m['available'] for m in card['metrics']], [False, True, True, True, True])
+        self.assertEqual(expiry, NOW.timestamp() + _FAIL_TTL)
+
+    def test_overlapping_force_refreshes_share_one_result(self):
+        from collect.macro import MacroRadar
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier, Lock
+
+        radar = MacroRadar(None)
+        gate, lock = Barrier(4), Lock()
+
+        # All readers must see the same cache generation before one starts its download.
+        class Gate:
+            def __enter__(self):
+                gate.wait(timeout=3)
+                lock.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        radar._locks['fed_liquidity'] = Gate()
+        with patch.object(radar, '_fed_liquidity', return_value=(0, {})) as build, ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda _: radar.card('fed_liquidity', force=True), range(4)))
+        build.assert_called_once()
+        self.assertTrue(all(result is results[0] for result in results))

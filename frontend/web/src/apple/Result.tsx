@@ -4,13 +4,29 @@ import type {Run, RunDetail, StrategyCatalog, BenchmarkSpec, BenchmarkSeries} fr
 import {useValue, useOperation} from '../interaction/model';
 import {strategyGroups} from '../research/groups';
 import {attemptNames, configuration, resultMetrics} from '../research/model';
-import {amount, day, errorMessage, number, record, security, status as statusText, text} from '../shared/format';
+import {amount, day, errorMessage, number, percent, record, security, status as statusText, text} from '../shared/format';
 import {go} from '../app/router';
 import {ARCHIVE_QUERY} from './queries';
 import {Card, DataTable, Empty, KV, Metric, Notice, PageHead, Tabs, Tag} from './ui';
+import {GatePipeline} from './GatePipeline';
+import type {GateStep} from './GatePipeline';
 import {firstError} from './summary';
 
-type ResultTab = 'overview' | 'config' | 'trades' | 'limits';
+type ResultTab = 'overview' | 'config' | 'trades' | 'validation' | 'limits';
+
+type Validation = {
+  verdict: string | null; note: string; moments_basis: string;
+  ledger: {trials: number; family_trials: number; runs_considered: number};
+  dsr_global: {dsr: number | null; sr_star: number; trials: number} | null;
+  dsr_family: {dsr: number | null; sr_star: number; trials: number} | null;
+  pbo: {pbo: number; candidates: number; periods: number} | null; pbo_reason: string | null;
+  stability: {years: {year: string; return: number; sharpe: number | null}[]; positive_years: number;
+    split: {split: string; before: {return: number; sharpe_annual: number | null; n: number};
+      after: {return: number; sharpe_annual: number | null; n: number}} | null} | null;
+  stability_reason?: string;
+  holdout: {start: string; spends: number; touched_runs: number} | null;
+  gates?: GateStep[];
+};
 
 // A benchmark and an equity curve share a calendar, not an array index. Slicing
 // the benchmark positionally puts Monday's index level on top of a Tuesday
@@ -115,8 +131,11 @@ export default function Result({runId}: {runId: string}) {
   }, [value, benchId]);
   const bench = useOperation<BenchmarkSeries>('apple:result:benchmark', 'research.benchmark',
     benchWindow ?? {}, !!benchId && !!benchWindow);
+  const validation = useOperation<Validation>('apple:result:validation', 'research.validation',
+    {id: runId}, (tab === 'overview' || tab === 'validation') && !!runId, true, {fresh: 60_000});
+  const check = validation.value;
   const metrics = value ? resultMetrics(value) : [];
-  const error = firstError(archives.error, plugins.error, detail.error, bench.error);
+  const error = firstError(archives.error, plugins.error, detail.error, bench.error, validation.error);
 
   // Paging belongs to the run you are reading, not to the tab it sat in.
   useEffect(() => { setOffset(0); }, [runId, setOffset]);
@@ -149,7 +168,17 @@ export default function Result({runId}: {runId: string}) {
     <PageHead eyebrow="Run" title={group?.spec ? (text(group.spec.name) ?? '策略') : '已移除策略'}
       subtitle={<>
         {names.get(runId) ?? '一次尝试'} · {group?.runs.length ?? 0} 次尝试中的一次
-        {value && <> · <Tag tone={value.status === 'complete' ? 'green' : 'blue'}>{statusText(value.status)} · 未验收</Tag></>}
+        {value && <> · <Tag tone={
+          check?.gates?.length
+            ? (check.gates.some(g => g.status === 'fail') ? 'red'
+              : check.gates.some(g => g.status === 'warn') ? 'amber' : 'green')
+            : (value.status === 'complete' ? 'green' : 'blue')
+        }>{
+          check?.gates?.length
+            ? (check.gates.some(g => g.status === 'fail') ? '门禁未通过'
+              : check.gates.some(g => g.status === 'warn') ? '门禁需关注' : '门禁全部通过')
+            : statusText(value.status)
+        }</Tag></>}
       </>}
       actions={<>
         <button className="btn" type="button" onClick={back}>返回策略详情</button>
@@ -167,7 +196,7 @@ export default function Result({runId}: {runId: string}) {
 
     <Tabs<ResultTab> label="结果分区" value={tab} onChange={setTab} options={[
       {value: 'overview', label: '概览'}, {value: 'config', label: '配置详情'},
-      {value: 'trades', label: '成交记录'}, {value: 'limits', label: '数据限制'},
+      {value: 'trades', label: '成交记录'}, {value: 'validation', label: '过拟合检验'}, {value: 'limits', label: '数据限制'},
     ]} />
 
     {error && <Notice tone="error">{errorMessage(error)}</Notice>}
@@ -177,6 +206,11 @@ export default function Result({runId}: {runId: string}) {
         {metrics.map(item => <Card key={item.name}><Metric label={item.name} value={item.value} small /></Card>)}
         {!metrics.length && <Card><Metric label="结果" value="读取中" small /></Card>}
       </div>
+      {!!check?.gates?.length && (
+        <div style={{marginBottom: 18}}>
+          <GatePipeline steps={check.gates} running={validation.status === 'pending'} />
+        </div>
+      )}
       <div className="grid" style={{gridTemplateColumns: 'minmax(0, 1.6fr) minmax(0, 1fr)', alignItems: 'start'}}>
         <Card title="权益曲线" hint={value?.equity_sampling ? '序列经过抽样' : `${value?.equity.length ?? 0} 个观测`}
           extra={<select className="input" aria-label="基准对照" style={{width: 150}} value={benchId}
@@ -230,6 +264,41 @@ export default function Result({runId}: {runId: string}) {
         {label: '过户费', align: 'right', render: row => <span className="num">{row.transfer}</span>},
         {label: '状态', render: row => row.state},
       ]} rows={trades} empty={detail.status === 'pending' ? '读取中…' : '暂无成交记录'} />
+    </Card>}
+
+    {tab === 'validation' && <Card title="过拟合检验" hint="把全部存档尝试当作多重检验"
+      extra={check?.verdict && <Tag tone={check.verdict === 'pass' ? 'green' : check.verdict === 'fail' ? 'red' : undefined}>
+        {check.verdict === 'pass' ? '通过' : check.verdict === 'fail' ? '未通过' : '证据偏弱'}</Tag>}>
+      {!check ? <Empty busy={validation.status === 'pending'}>计算中…</Empty> : <>
+        <KV items={[
+          {name: '多重检验次数（全部存档）', value: number(check.ledger.trials, 0)},
+          {name: '同策略尝试次数', value: number(check.ledger.family_trials, 0)},
+          {name: '通缩夏普（全部）', value: check.dsr_global?.dsr == null ? '无法计算' : percent(check.dsr_global.dsr)},
+          {name: '通缩夏普（同策略）', value: check.dsr_family?.dsr == null ? '无法计算' : percent(check.dsr_family.dsr)},
+          {name: '运气能达到的年化夏普', value: check.dsr_global ? number(check.dsr_global.sr_star * Math.sqrt(252), 2) : '无法计算'},
+          {name: '回测过拟合概率 PBO', value: check.pbo ? `${percent(check.pbo.pbo)}（${check.pbo.candidates} 个候选，${check.pbo.periods} 期）` : (check.pbo_reason ?? '无法计算')},
+          {name: '收益分布', value: check.moments_basis === 'observed' ? '按逐日净值实测' : '假设正态（旧版存档）'},
+          {name: '正收益年份', value: check.stability ? `${check.stability.positive_years} / ${check.stability.years.length}` : (check.stability_reason ?? '无法计算')},
+          ...(check.holdout ? [
+            {name: '样本外起点', value: check.holdout.start},
+            {name: '该策略已花费的样本外检验', value: number(check.holdout.spends, 0)},
+            {name: '已触碰样本外的回测数', value: number(check.holdout.touched_runs, 0)},
+          ] : [{name: '样本外锁', value: '未启用（data/holdout.json 不存在）'}]),
+        ]} />
+        {check.stability?.split && <div className="faint" style={{marginTop: 12, fontSize: 11}}>
+          {check.stability.split.split} 之前：收益 {percent(check.stability.split.before.return)}，年化夏普 {number(check.stability.split.before.sharpe_annual, 2)}；
+          之后：收益 {percent(check.stability.split.after.return)}，年化夏普 {number(check.stability.split.after.sharpe_annual, 2)}。
+        </div>}
+        {!!check.stability?.years.length && <>
+          <div className="divider" />
+          <DataTable columns={[
+            {label: '年份', render: row => <span className="num">{row.year}</span>},
+            {label: '收益', align: 'right', render: row => <span className="num">{percent(row.return)}</span>},
+            {label: '年化夏普', align: 'right', render: row => <span className="num">{number(row.sharpe, 2)}</span>},
+          ]} rows={check.stability.years} empty="暂无" />
+        </>}
+        <div className="faint" style={{marginTop: 12, fontSize: 11}}>{check.note}</div>
+      </>}
     </Card>}
 
     {tab === 'limits' && <Card title="数据限制与验收">

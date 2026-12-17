@@ -3,8 +3,8 @@
 Opening a store used to do this. It read every Parquet part and grouped every
 logical key of every table, which on eighteen million bars is minutes of
 startup spent under the write lock re-proving what the commit that wrote those
-rows already proved. Open now repairs -- a stray file left by a dead commit, a
-manifest entry whose file is gone -- and this is the audit, on demand.
+rows already proved. Open checks that each manifest file exists under its table directory.
+This command audits the stored rows on demand.
 
 DuckDB allows a single writer per file, so run this while the service is
 stopped:

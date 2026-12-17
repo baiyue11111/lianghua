@@ -61,6 +61,39 @@ def payload(**changes):
 
 
 class HistoricalDataTests(unittest.TestCase):
+    def test_evidence_hash_ignores_bytes_under_nulls_but_covers_present_values(self):
+        import pyarrow as pa
+
+        def evidence(observed, hidden):
+            values = pa.array([observed, hidden], type=pa.float64())
+            column = pa.Array.from_buffers(values.type, 2, [pa.py_buffer(b'\x01'), values.buffers()[1]])
+            return digest(pa.table({'profit_growth': column}))
+
+        self.assertEqual(evidence(1, 2), evidence(1, 3))
+        self.assertNotEqual(evidence(1, 2), evidence(2, 2))
+        self.assertNotEqual(evidence(1, 0), digest(pa.table({'profit_growth': [1., 0.]})))
+
+    def test_column_windows_keep_order_and_exclude_current_session_from_open(self):
+        import numpy as np
+        from market.columns import Fields, History, forward_fill, previous
+        from protocol import _json_value
+        from datetime import datetime, UTC
+
+        values = np.array([[np.nan, 2., np.nan, 4.], [5., np.nan, 7., np.nan]])
+        valid = np.isfinite(values)
+        np.testing.assert_equal(forward_fill(values, valid), [[np.nan, 2., 2., 4.], [5., 5., 7., 7.]])
+        np.testing.assert_equal(previous(values, valid), [[np.nan, np.nan, 2., 2.], [np.nan, 5., 5., 7.]])
+        names = ('A', 'B')
+        args = (names, {'A': 0, 'B': 1}, None, {'close': values}, ('close',))
+        at = tuple(datetime(2020, 1, i, tzinfo=UTC) for i in range(1, 5))
+        fields = Fields(*args, 2).subset(('B',))
+        self.assertEqual(_json_value(fields), {'B': {'close': 7.}})
+        history = History(*args, at, 0, 4).subset(('B', 'A'))
+        self.assertEqual(tuple(history), ('B', 'A'))
+        self.assertEqual(tuple(history['A'][2:1]), ())
+        self.assertEqual([bar.fields['close'] for bar in history['A'][::-2]], [4., 2.])
+        self.assertEqual(history['B'][-2].at, at[2])
+
     def test_raw_query_pushes_only_selected_symbols_to_native_table(self):
         from unittest.mock import patch
         with TemporaryDirectory() as temp:

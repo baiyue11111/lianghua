@@ -44,6 +44,10 @@ export const OPS: OpDef[] = [
   // 策略与回测 · 7
   {operation: 'backtest.strategies', label: '策略目录', group: '策略与回测', mode: 'read', page: 'strategies'},
   {operation: 'research.runs', label: '回测存档', group: '策略与回测', mode: 'read', page: 'strategies'},
+  {operation: 'research.validation', label: '过拟合检验', group: '策略与回测', mode: 'read', page: 'result'},
+  {operation: 'paper.selection', label: '实盘策略状态', group: '策略与回测', mode: 'read', page: 'strategies'},
+  {operation: 'paper.select', label: '切换实盘策略', group: '策略与回测', mode: 'write', page: 'strategies'},
+  {operation: 'paper.reconcile', label: '实盘自动闭环巡检', group: '策略与回测', mode: 'write', page: 'strategies'},
   {operation: 'research.run', label: '单次回测结果', group: '策略与回测', mode: 'read', page: 'result'},
   {operation: 'backtest.prepare', label: '回测预检', group: '策略与回测', mode: 'write', page: 'run'},
   {operation: 'backtest.run', label: '运行回测', group: '策略与回测', mode: 'write', page: 'run'},

@@ -3,7 +3,27 @@ import Chart from '../shared/chart';
 import type {BenchmarkSeries} from '@display/research/port';
 import {useOperation} from '../interaction/model';
 import {day, percent} from '../shared/format';
+import {go} from '../app/router';
 import {Card, Empty, Lamp, Notice, PageHead, Segmented, Tag} from './ui';
+
+const openSymbol = (symbol: string) => go({name: 'market', code: symbol});
+
+function SymbolLink({symbol, name}: {symbol: string; name?: string | null}) {
+  return (
+    <button
+      type="button"
+      className="rowbtn"
+      title={`查看 ${symbol} 行情`}
+      onClick={e => {e.stopPropagation(); openSymbol(symbol);}}
+      style={{display: 'inline-flex', alignItems: 'center', gap: 6, padding: 0}}
+    >
+      {name ? <>
+        <span style={{fontWeight: 550}}>{name}</span>
+        <span className="mono faint">{symbol}</span>
+      </> : <span className="mono">{symbol}</span>}
+    </button>
+  );
+}
 
 interface PaperTrade {
   symbol: string;
@@ -214,25 +234,25 @@ function PlanTimelineBlock({
     </div>
     <div className="paper-log-items">
       {plan.waiting_since && <div><time>{formatStamp(plan.waiting_since)}</time> · 等待连续交易报价</div>}
-      {plan.events?.map((e,i) => <div key={i}>{formatStamp(e.at)} · {e.symbol} · {orderState[e.reason] ?? e.reason} · 余 {e.shares} 股</div>)}
+      {plan.events?.map((e,i) => <div key={i}>{formatStamp(e.at)} · <SymbolLink symbol={e.symbol} /> · {orderState[e.reason] ?? e.reason} · 余 {e.shares} 股</div>)}
       {plan.incidents?.map((incident, i) => <div key={i}><time>{formatStamp(incident.at)}</time> · 执行异常 · {incident.error}</div>)}
       {plan.submission && <div>
         <time>{formatStamp(plan.submission.at)}</time> · 提交 {plan.submission.orders.length} 笔 · 当时冻结 ¥{Number(plan.submission.reserved_cash).toLocaleString('zh-CN')}
-        {plan.submission.orders.map((o, i) => <div key={i}>{o.symbol} · {o.side === 'buy' ? '限价买入' : '限价卖出'} {o.shares} 股 · ¥{o.limit}</div>)}
-        {plan.submission.cancelled.map((o, i) => <div key={i}>{o.symbol} · 未受理 · {o.reason}</div>)}
+        {plan.submission.orders.map((o, i) => <div key={i}><SymbolLink symbol={o.symbol} /> · {o.side === 'buy' ? '限价买入' : '限价卖出'} {o.shares} 股 · ¥{o.limit}</div>)}
+        {plan.submission.cancelled.map((o, i) => <div key={i}><SymbolLink symbol={o.symbol} /> · 未受理 · {o.reason}</div>)}
       </div>}
       {shownOrders.map((o, i) => {
         const isBuy = o.side.toLowerCase() === 'buy';
         return <div className="paper-log-line" key={`${o.symbol}-${i}`}>
           <Tag tone={isBuy ? 'red' : 'green'}>{isBuy ? '准备买入' : '准备卖出'}</Tag>
-          <span className="mono paper-sym">{o.symbol}</span>
+          <span className="paper-sym"><SymbolLink symbol={o.symbol} /></span>
           <span className="num">{o.shares.toLocaleString('zh-CN')} 股</span>
           {o.reason && <span className="faint paper-reason">{o.reason}</span>}
         </div>;
       })}
       {decisions.map(d => <div className="paper-log-line" key={`dec-${d.symbol}`}>
         <Tag tone={d.status === 'skipped' ? 'amber' : undefined}>{d.status === 'skipped' ? '跳过' : '保持持仓'}</Tag>
-        <span className="mono paper-sym">{d.symbol}</span>
+        <span className="paper-sym"><SymbolLink symbol={d.symbol} /></span>
         <span className="muted paper-reason">{d.reason}</span>
       </div>)}
       {!totalOrders && !decisions.length && <div className="paper-log-empty">什么都不做 · 无委托</div>}
@@ -443,8 +463,7 @@ export default function Paper() {
   const toggleExpand = (key: string) => setExpandedKeys(prev => ({...prev, [key]: !prev[key]}));
 
   const strategyLabel = value?.strategy ? value.strategy.split('.').pop() : value?.config?.replace(/\.json$/i, '');
-  const subtitleParts = [
-    strategyLabel,
+  const metaParts = [
     value?.paper_start ? `${day(value.paper_start)} 开户` : null,
     hasRows ? `已运行 ${rows.length} 个交易日` : null,
   ].filter(Boolean);
@@ -458,7 +477,21 @@ export default function Paper() {
     <PageHead
       eyebrow="实盘"
       title="模拟实盘"
-      subtitle={subtitleParts.length ? subtitleParts.join(' · ') : '冻结策略每日实盘跟踪'}
+      subtitle={strategyLabel || metaParts.length ? <>
+        {value?.strategy ? (
+          <span
+            role="button"
+            tabIndex={0}
+            onClick={() => go({name: 'strategy', key: value.strategy!})}
+            onKeyDown={e => (e.key === 'Enter' || e.key === ' ') && go({name: 'strategy', key: value.strategy!})}
+            style={{cursor: 'pointer', color: 'var(--accent, #0071e3)', fontWeight: 500}}
+          >
+            {strategyLabel} ›
+          </span>
+        ) : strategyLabel}
+        {strategyLabel && metaParts.length > 0 && ' · '}
+        {metaParts.join(' · ')}
+      </> : '冻结策略每日实盘跟踪'}
       actions={<>
         {live && <span className="paper-job-pill"><Lamp level="ok" active={live.phase === 'trading'}/>{phaseLabel}{quoteClock ? ` · ${quoteClock}` : ''}</span>}
         {jobStatus === 'running' && <span className="paper-job-pill"><Lamp level="ok" active/>正在更新账户与决策</span>}
@@ -598,17 +631,17 @@ export default function Paper() {
                           {filteredOrders.map((o, i) => {
                             const isBuy = o.side.toLowerCase() === 'buy';
                             const w = planWeights?.[o.symbol];
-                            return <tr key={`${o.symbol}-${i}`}>
+                            return <tr key={`${o.symbol}-${i}`} style={{cursor: 'pointer'}} onClick={() => openSymbol(o.symbol)}>
                               <td><Tag tone={isBuy ? 'red' : 'green'}>{isBuy ? '准备买入' : '准备卖出'}</Tag></td>
-                              <td className="mono">{o.symbol}</td>
+                              <td><SymbolLink symbol={o.symbol} /></td>
                               <td className="right num">{o.shares.toLocaleString('zh-CN')} 股</td>
                               {planWeights && <td className="right num muted">{w !== undefined ? percent(w) : '—'}</td>}
                               <td className="muted">{o.reason ?? '—'}</td>
                             </tr>;
                           })}
-                          {plan.decisions?.map(d => <tr key={`d-${d.symbol}`}>
+                          {plan.decisions?.map(d => <tr key={`d-${d.symbol}`} style={{cursor: 'pointer'}} onClick={() => openSymbol(d.symbol)}>
                             <td><Tag tone={d.status === 'skipped' ? 'amber' : undefined}>{d.status === 'skipped' ? '跳过' : '保持持仓'}</Tag></td>
-                            <td className="mono">{d.symbol}</td>
+                            <td><SymbolLink symbol={d.symbol} /></td>
                             <td className="right num faint">—</td>
                             {planWeights && <td className="right num faint">—</td>}
                             <td className="muted">{d.reason}</td>
@@ -636,11 +669,8 @@ export default function Paper() {
                           {filteredHeld.map(([symbol, shares]) => {
                             const m = liveMarks[symbol];
                             const tone = !m || m.pnl === 0 ? '' : m.pnl > 0 ? ' up' : ' down';
-                            return <tr key={symbol}>
-                              <td>
-                                <span style={{fontWeight: 550}}>{m?.name || symbol}</span>
-                                {m?.name && <span className="mono faint" style={{marginLeft: 6}}>{symbol}</span>}
-                              </td>
+                            return <tr key={symbol} style={{cursor: 'pointer'}} onClick={() => openSymbol(symbol)}>
+                              <td><SymbolLink symbol={symbol} name={m?.name} /></td>
                               <td className="right num">{shares.toLocaleString('zh-CN')} 股</td>
                               <td className="right num muted">{m ? `¥${m.cost.toFixed(2)}` : '—'}</td>
                               <td className="right num">{m ? `¥${m.price.toFixed(2)}` : '—'}</td>
@@ -666,8 +696,8 @@ export default function Paper() {
                           {filteredHeld.map(([symbol, shares]) => {
                             const nextOrder = orderBySymbol.get(symbol);
                             const w = planWeights?.[symbol];
-                            return <tr key={symbol}>
-                              <td className="mono">{symbol}</td>
+                            return <tr key={symbol} style={{cursor: 'pointer'}} onClick={() => openSymbol(symbol)}>
+                              <td><SymbolLink symbol={symbol} /></td>
                               <td className="right num">{shares.toLocaleString('zh-CN')} 股</td>
                               {planWeights && <td className="right num muted">{w !== undefined ? percent(w) : '—'}</td>}
                               <td className="right">
@@ -766,7 +796,7 @@ export default function Paper() {
                     const isBuy = t.side.toLowerCase() === 'buy';
                     return <div className="paper-log-line" key={`lt-${i}`}>
                       <Tag tone={isBuy ? 'red' : 'green'}>{isBuy ? '买入' : '卖出'}</Tag>
-                      <span className="mono paper-sym">{t.symbol}</span>
+                      <span className="paper-sym"><SymbolLink symbol={t.symbol} /></span>
                       <span className="num">{t.shares.toLocaleString('zh-CN')} 股 × ¥{t.price}</span>{t.quote_at && <time>盘口 {formatStamp(t.quote_at)}</time>}
                       <span className="muted num">成交额 ¥{t.gross_amount.toLocaleString('zh-CN', {maximumFractionDigits: 0})}</span>
                     </div>;
@@ -776,7 +806,7 @@ export default function Paper() {
                   </button>}
                   {sessionCancelled.map((o, i) => <div className="paper-log-line" key={`lcx-${i}`}>
                     <Tag tone="amber">{o.side === 'buy' ? '撤销买单' : '撤销卖单'}</Tag>
-                    <span className="mono paper-sym">{o.symbol}</span>
+                    <span className="paper-sym"><SymbolLink symbol={o.symbol} /></span>
                     <span className="num">剩余 {o.shares.toLocaleString('zh-CN')} 股</span>
                     {o.reason && <span className="faint paper-reason">{o.reason}</span>}
                   </div>)}
@@ -838,7 +868,7 @@ export default function Paper() {
                     const isBuy = t.side.toLowerCase() === 'buy';
                     return <div className="paper-log-line" key={`tr-${i}`}>
                       <Tag tone={isBuy ? 'red' : 'green'}>{isBuy ? '买入' : '卖出'}</Tag>
-                      <span className="mono paper-sym">{t.symbol}</span>
+                      <span className="paper-sym"><SymbolLink symbol={t.symbol} /></span>
                       <span className="num">{t.shares.toLocaleString('zh-CN')} 股 × ¥{t.price}</span>{t.quote_at && <time>盘口 {formatStamp(t.quote_at)}</time>}
                       <span className="muted num">成交额 ¥{t.gross_amount.toLocaleString('zh-CN')}</span>
                     </div>;
@@ -848,7 +878,7 @@ export default function Paper() {
                   </button>}
                   {cancelled.map((o, i) => <div className="paper-log-line" key={`cx-${i}`}>
                     <Tag tone="amber">{o.side === 'buy' ? '撤销买单' : '撤销卖单'}</Tag>
-                    <span className="mono paper-sym">{o.symbol}</span>
+                    <span className="paper-sym"><SymbolLink symbol={o.symbol} /></span>
                     <span className="num">剩余 {o.shares.toLocaleString('zh-CN')} 股</span>
                     {o.reason && <span className="faint paper-reason">{o.reason}</span>}
                   </div>)}

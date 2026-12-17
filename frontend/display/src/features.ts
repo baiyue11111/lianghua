@@ -13,6 +13,7 @@ const defs:Record<string,{input:object;mode?:'write';changes?:Operation['changes
  'backtest.strategies':{input:object()},
  'research.runs':{input:object({limit:{type:'integer',minimum:1},offset:integer},[])},
  'research.run':{input:object({id:text,offset:integer})},
+ 'research.validation':{input:object({id:text,peers:{type:'array',items:text}},['id'])},
  'research.benchmarks':{input:object()},
  // start/end are optional: omitted means the benchmark's own stored span, so a
  // chart never has to guess a window. Existing callers may still pass a range.
@@ -21,7 +22,8 @@ const defs:Record<string,{input:object;mode?:'write';changes?:Operation['changes
  'radar.flow':{input:object({day:text,q:text,limit:{type:'integer',minimum:1,maximum:500},min_ratio:{type:'number',exclusiveMinimum:1},min_amount:{type:'number',minimum:0},min_breadth:{type:'integer',minimum:1}},[])},
  'radar.intraday':{input:object({day:text,codes:{type:'array',items:text}},[])},
  'radar.daily':{input:object({days:{type:'integer',minimum:1,maximum:120},min_ratio:{type:'number',exclusiveMinimum:1},min_amount:{type:'number',minimum:0},min_breadth:{type:'integer',minimum:1}},[])},
- 'radar.vix':{input:object()},
+ 'radar.vix':{input:object({force:boolean},[])},
+ 'radar.board':{input:object({id:text,force:boolean},[])},
  'collection.sources':{input:object()},
  'collection.sync':{input:object({id:text,input:{type:'object'}}),mode:'write'},
  'collection.schedule':{input:object({id:text,enabled:boolean,interval_seconds:{type:'integer',minimum:30},input:{type:'object'}}),mode:'write'},
@@ -60,6 +62,14 @@ const defs:Record<string,{input:object;mode?:'write';changes?:Operation['changes
  // One replay exceeds the transport budget, so the day is advanced as a job
  // and the page polls paper.report: a slow replay never decides a day.
  'paper.advance':{input:object({config:text,end:text},['config']),mode:'write'},
+ 'paper.selection':{input:object()},
+ 'paper.select':{input:{type:'object',properties:{
+   action:text,
+   archive_id:text,
+   reason:text,
+   strategies:{type:'array',items:{type:'object',properties:{module:text,config:{type:['string','null']},weight:{type:'number'},weight_source:text},required:['module'],additionalProperties:false}},
+ },required:['action'],additionalProperties:false},mode:'write'},
+ 'paper.reconcile':{input:object({dry_run:boolean,allocator:text,max_pillars:{type:'integer',minimum:1,maximum:10}},[]),mode:'write'},
  'collection.describe':{input:object()},
  'collection.inspect':{input:object({source_id:text,codes:{type:'array',items:text},start:text,end:text,fields:{type:'array',items:text}},['source_id'])},
  'collection.run':{input:{oneOf:[object({market:text,command:{enum:['range','latest','check','status']},data:{type:'array',items:text},codes:{type:'array',items:text},fields:{type:'array',items:text},start:text,end:text,refresh:boolean},['market','command']),{type:'object',required:['source_id'],properties:{source_id:text},not:{required:['market']},additionalProperties:true}]},mode:'write'},

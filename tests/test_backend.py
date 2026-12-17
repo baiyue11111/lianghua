@@ -530,7 +530,7 @@ class ProtocolTests(unittest.TestCase):
                 result = asyncio.run(port.send(request))[0]
                 self.assertEqual(result.kind, 'resource')
                 modules = {row['key']: row for row in result.data['modules']}
-                self.assertEqual(list(modules), ['service', 'collection', 'research', 'radar'])
+                self.assertEqual(list(modules), ['service', 'collection', 'data', 'research', 'radar'])
                 self.assertEqual(modules['service']['label'], '系统日志')
                 events = modules['service']['events']
                 event, = [item for item in events if item['label'] != '国家队雷达']

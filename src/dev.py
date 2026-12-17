@@ -1,23 +1,4 @@
-"""Start the two services this checkout needs, and say what is actually true.
-
-A port that accepts a connection proves one thing: something is listening.  It
-does not prove that thing answers, and it does not prove it is *this* checkout's
-process.  Both used to be assumed here -- one ``socket.create_connection`` was
-enough to print "后端已启动，复用现有进程" -- so a backend whose supervisor had
-died was adopted as healthy, and the first symptom was a stack trace from
-somebody else's program.  Three questions are asked separately now, in order:
-
-* **serving** -- does it answer as this service?  The backend has ``/healthz``;
-  a vite dev server answers ``/@vite/client`` and serves this ``index.html``.
-* **identity** -- is it this checkout?  The catalog path in the health answer is
-  the proof; another checkout on the same port is a different fleet.
-* **ownership** -- did this launcher start it?  Only then does it stop it.
-
-What is left is supervision the platform does not provide: launchd's
-``KeepAlive`` restarts on *exit* and cannot see a process that is alive but no
-longer serving (and cannot even be bootstrapped in a non-GUI session), so the
-serving predicate above is what ``--status`` reports and ``--stop`` acts on.
-"""
+"""Start backend and frontend dev services with verified reuse and clean process-group teardown."""
 
 import argparse
 import http.client
@@ -25,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -35,15 +17,10 @@ from typing import NamedTuple
 
 CATALOG = Path("data") / "catalog.duckdb"
 STEPS = 3
-
-# Environment markers of a supervisor whose lifetime is a task, not a login.
-# An agent sandbox sets these on every child it spawns; when the task ends the
-# sandbox closes the file/exec credential the child inherited, and a server that
-# was started there keeps its socket while losing the ability to open a file.
-# That is a process that looks alive and answers with stack traces.
 EPHEMERAL = ("CODEBUDDY_SANDBOX_BROKER_EXECUTION_ATTEMPT_ID", "SANDBOX_CENTER_UID")
-
 FREE, SERVING, IMPOSTOR = "free", "serving", "impostor"
+LABELS = {FREE: "空闲", SERVING: "服务中", IMPOSTOR: "假死/非本服务"}
+_MAIN_ENTRY_RE = re.compile(r'src=["\']\.?/src/main\.tsx(?:[?"\'])')
 
 
 class Service(NamedTuple):
@@ -68,10 +45,25 @@ def create_app():
     return web_app(build_backend(Path.cwd()))
 
 
-# -- the three questions ------------------------------------------------------
+def _wait_until(predicate, timeout: float, step: float = 0.05) -> bool:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(step)
+    return True
+
+
+def _run_text(*cmd: str) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# -- probing ------------------------------------------------------------------
 
 def port_open(host: str, port: int) -> bool:
-    """Whether something already answers on this loopback endpoint."""
     try:
         with socket.create_connection((host, port), timeout=0.3):
             return True
@@ -80,10 +72,9 @@ def port_open(host: str, port: int) -> bool:
 
 
 def http_get(host: str, port: int, path: str, timeout: float = 1.0):
-    """``(status, body)`` from a loopback GET. ``(0, reason)`` if unreadable."""
     connection = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
-        connection.request("GET", path, headers={"Connection": "close"})
+        connection.request("GET", path, headers={"Connection": "close", "Accept": "text/html, */*"})
         response = connection.getresponse()
         return response.status, response.read(65536).decode("utf-8", "replace")
     except (OSError, http.client.HTTPException) as error:
@@ -93,7 +84,6 @@ def http_get(host: str, port: int, path: str, timeout: float = 1.0):
 
 
 def backend_serving(host: str, port: int, root: Path):
-    """``(ok, evidence)``: is the thing on this port this checkout's backend?"""
     status, body = http_get(host, port, "/healthz")
     if status != 200:
         return False, f"/healthz 无有效响应（{status or body}）"
@@ -103,69 +93,95 @@ def backend_serving(host: str, port: int, root: Path):
         return False, "/healthz 返回的不是 JSON"
     if value.get("service") != "lianghua-backend":
         return False, f"是别的服务（{value.get('service')!r}）"
-    expected = str((root / CATALOG).resolve())
     reported = value.get("catalog")
-    if reported and Path(reported).resolve() != Path(expected):
+    if reported and Path(reported).resolve() != (root / CATALOG).resolve():
         return False, f"是另一个 checkout 的后端（catalog={reported}）"
     return True, f"pid={value.get('pid')} 由{value.get('started_by', '未知')}启动"
 
 
 def frontend_serving(host: str, port: int, root: Path):
-    """``(ok, evidence)``: is the thing on this port a vite dev server of ours?"""
     status, body = http_get(host, port, "/@vite/client")
     if status != 200 or "createHotContext" not in body:
         return False, f"/@vite/client 不是 vite 开发服务器（{status or body}）"
     status, page = http_get(host, port, "/")
-    if status != 200 or 'src="/src/main.tsx"' not in page:
-        return False, "根页面不是这个项目（index.html 不匹配）"
+    if status != 200 or not _MAIN_ENTRY_RE.search(page):
+        return False, f"根页面不是这个项目（status={status or page}，index.html 不匹配）"
     return True, "vite 开发服务器"
 
 
+SERVICES = ((BACKEND, backend_serving), (FRONTEND, frontend_serving))
+
+
 def probe(service: Service, ready, root: Path):
-    """``(state, evidence)`` where state is free, serving or impostor."""
     if not port_open(service.host, service.port):
         return FREE, "端口空闲"
     ok, evidence = ready(service.host, service.port, root)
     return (SERVING if ok else IMPOSTOR), evidence
 
 
+def describe(pid: str) -> str:
+    if not pid or pid == "?":
+        return ""
+    return " ".join(_run_text("ps", "-p", pid, "-o", "command=").split())[:100]
+
+
 def owner(host: str, port: int):
-    """``(pid, command)`` of the process listening on the port, when knowable."""
-    try:
-        result = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
-                                capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return None, ""
-    pids = [line.strip() for line in result.stdout.splitlines() if line.strip().isdigit()]
-    if not pids:
-        return None, ""
-    return pids[0], describe(pids[0])
+    out = _run_text("lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t")
+    pids = [line.strip() for line in out.splitlines() if line.strip().isdigit()]
+    return (pids[0], describe(pids[0])) if pids else (None, "")
 
 
 def impostor_message(service: Service, evidence: str, pid, command: str) -> str:
-    """Say what is on the port and how to take it back."""
     holder = f"PID {pid}{'：' + command if command else ''}" if pid else "占用者未知"
     return (f"{service.name}端口 {service.port} 被占用，但它不是可用的服务：{evidence}。\n"
             f"  占用进程：{holder}\n"
-            f"  这不是启动失败，是端口上已经有一个别的东西。先停掉它再启动：\n"
-            f"    uv run lianghua-dev --stop        （或 kill {pid or '<PID>'}）")
+            f"  先停掉它再启动：uv run lianghua-dev --stop  （或 kill {pid or '<PID>'}）")
 
 
-# -- starting ----------------------------------------------------------------
+# -- process lifecycle --------------------------------------------------------
+
+def frontend_command(web: Path) -> list[str]:
+    vite = web / "node_modules" / "vite" / "bin" / "vite.js"
+    node = shutil.which("node")
+    if node and vite.is_file():
+        return [node, str(vite), "--strictPort"]
+    return ["npm", "--prefix", str(web), "run", "dev", "--", "--strictPort"]
+
+
+def _signal_group(pgid: int, sig: int) -> bool:
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_processes(processes: list[subprocess.Popen], timeout: float = 5.0) -> None:
+    """Terminate every spawned process group, reaping leaders and escalating stragglers."""
+    pgids = [p.pid for p in processes]
+    for pgid in pgids:
+        _signal_group(pgid, signal.SIGTERM)
+    def all_gone() -> bool:
+        for p in processes:
+            p.poll()
+        return not any(_signal_group(pgid, 0) for pgid in pgids)
+    if not _wait_until(all_gone, timeout):
+        for pgid in pgids:
+            _signal_group(pgid, signal.SIGKILL)
+        _wait_until(all_gone, 2.0)
+    for p in processes:
+        try:
+            p.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
 
 def wait_for_port(process, host: str, port: int, ready=None, timeout: float = 120) -> None:
-    """Wait until the command is listening -- and, given ``ready``, answering.
-
-    Listening is not serving: a server that accepts and then errors, or one that
-    is still warming up, passes the socket test.  When ``ready`` is given, the
-    port has to pass the serving predicate before the wait returns, so a caller
-    cannot mistake "bound" for "usable".
-    """
-    deadline = time.monotonic() + timeout
-    evidence = "尚未监听"
+    deadline, evidence = time.monotonic() + timeout, "尚未监听"
     while True:
-        code = process.poll()
-        if code is not None:
+        if (code := process.poll()) is not None:
             raise RuntimeError(f"服务启动失败，退出码 {code}。")
         if port_open(host, port):
             if ready is None:
@@ -175,25 +191,18 @@ def wait_for_port(process, host: str, port: int, ready=None, timeout: float = 12
                 return
         if time.monotonic() >= deadline:
             raise TimeoutError(f"等待 {host}:{port} 启动超时（最后状态：{evidence}）。")
-        time.sleep(0.2)
+        time.sleep(0.05)
 
 
 def ensure(service: Service, command: list[str], cwd: Path,
            processes: list[subprocess.Popen], ready) -> bool:
-    """Reuse this service if it is serving, otherwise start it and wait.
-
-    Returns whether the command was started here.  A port that is occupied by
-    something which fails the serving predicate is refused, never adopted: the
-    launcher cannot manage what it did not start, and pretending otherwise is
-    what made a dead backend look healthy.
-    """
     state, evidence = probe(service, ready, cwd)
     if state == SERVING:
         print(f"    {service.name} {service.port} 已在服务中（{evidence}），复用。", flush=True)
         return False
     if state == IMPOSTOR:
-        pid, command_line = owner(service.host, service.port)
-        raise RuntimeError(impostor_message(service, evidence, pid, command_line))
+        pid, cmd = owner(service.host, service.port)
+        raise RuntimeError(impostor_message(service, evidence, pid, cmd))
     process = subprocess.Popen(command, cwd=cwd, start_new_session=True,
                                env={**os.environ, "LIANGHUA_STARTED_BY": started_by()})
     processes.append(process)
@@ -201,179 +210,117 @@ def ensure(service: Service, command: list[str], cwd: Path,
     return True
 
 
+def ephemeral_markers(environ=None) -> list[str]:
+    env = os.environ if environ is None else environ
+    return [key for key in EPHEMERAL if env.get(key)]
+
+
 def started_by() -> str:
-    """The label a child reports back as ``started_by`` in ``/healthz``."""
     return "临时会话" if ephemeral_markers() else "终端"
 
 
-def ephemeral_markers(environ=None) -> list[str]:
-    """The markers found in ``environ`` that make this a task-scoped supervisor."""
-    environ = os.environ if environ is None else environ
-    return [key for key in EPHEMERAL if environ.get(key)]
-
-
-# -- diagnostics and lifecycle ------------------------------------------------
-
-def describe(pid: str) -> str:
-    """A short command line for a pid, so a refusal says what to close."""
-    if not pid or pid == "?":
-        return ""
-    try:
-        result = subprocess.run(["ps", "-p", pid, "-o", "command="],
-                                capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return " ".join(result.stdout.split())[:100]
-
-
-LABELS = {FREE: "空闲", SERVING: "服务中", IMPOSTOR: "假死/非本服务"}
-
+# -- diagnostics, stop & catalog ---------------------------------------------
 
 def _width(text: str) -> int:
-    """Display width, because a Chinese label is two columns."""
-    return sum(2 if ord(character) > 0x2E80 else 1 for character in text)
-
-
-def _pad(text: str, width: int) -> str:
-    return text + " " * max(0, width - _width(text))
+    return sum(2 if ord(ch) > 0x2E80 else 1 for ch in text)
 
 
 def status(root: Path) -> int:
-    """Report both endpoints: port, pid, state, and the evidence for it.
-
-    This is the command whose absence let a dead backend pass for a live one:
-    the launcher printed "复用现有进程" from a socket accept, and nothing else
-    could tell a person that the process behind the port could no longer open a
-    file.
-    """
     rows = []
-    for service, ready in ((BACKEND, backend_serving), (FRONTEND, frontend_serving)):
+    for service, ready in SERVICES:
         state, evidence = probe(service, ready, root)
-        pid, command = owner(service.host, service.port) if state != FREE else ("", "")
-        rows.append((service.name, str(service.port), pid or "-",
-                     LABELS[state], evidence, command))
+        pid, cmd = owner(service.host, service.port) if state != FREE else ("", "")
+        rows.append((service.name, str(service.port), pid or "-", LABELS[state], evidence, cmd))
     headers = ("服务", "端口", "PID", "状态", "证据", "命令")
-    widths = [max(_width(row[index]) for row in (*rows, headers)) for index in range(6)]
-    print("  ".join(_pad(headers[index], widths[index]) for index in range(6)).rstrip())
-    for row in rows:
-        print("  ".join(_pad(row[index], widths[index]) for index in range(6)).rstrip())
-    impostors = [row for row in rows if row[3] == LABELS[IMPOSTOR]]
-    idle = [row for row in rows if row[3] == LABELS[FREE]]
+    widths = [max(_width(r[i]) for r in (*rows, headers)) for i in range(6)]
+    for row in (headers, *rows):
+        print("  ".join(row[i] + " " * (widths[i] - _width(row[i])) for i in range(6)).rstrip())
+    impostors = [r[0] for r in rows if r[3] == LABELS[IMPOSTOR]]
+    idle = [r[0] for r in rows if r[3] == LABELS[FREE]]
     if not impostors and not idle:
         return 0
-    # 假死和空闲是两件事，分开说：一个要清掉，一个只是没启动。
     if impostors:
-        print(f"\n有端口被占着，但那不是我们的服务，也已经不能工作："
-              f"{', '.join(row[0] for row in impostors)}。"
-              "\n  uv run lianghua-dev --stop    清掉它。", file=sys.stderr)
+        print(f"\n有端口被占着，但那不是我们的服务：{', '.join(impostors)}。\n"
+              "  uv run lianghua-dev --stop    清掉它。", file=sys.stderr)
     if idle:
-        print(f"\n未运行：{', '.join(row[0] for row in idle)}。", file=sys.stderr)
+        print(f"\n未运行：{', '.join(idle)}。", file=sys.stderr)
     print("  uv run lianghua-dev    启动。", file=sys.stderr)
     return 1
 
 
 def wait_for_exit(pid: str, timeout: float = 20) -> bool:
-    """Wait until the process is gone. A closed socket is not an exit.
-
-    The backend releases the catalog lock when the interpreter exits, not when
-    it stops listening, so a stop that only waits for the port would let the
-    next start fail on a busy database for a few seconds and look like a leak.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    def exited() -> bool:
         try:
             os.kill(int(pid), 0)
+            return False
         except (OSError, ValueError):
             return True
-        time.sleep(0.2)
-    return False
+    return _wait_until(exited, timeout)
+
+
+def _signal_target(pid: int, sig: int) -> None:
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        pgid = -1
+    (os.killpg if pgid == pid and pgid != os.getpgid(0) else os.kill)(pid, sig)
 
 
 def stop(root: Path, out=print) -> int:
-    """Stop whatever serves these two ports, gracefully, and prove it stopped.
-
-    Owning a port is not owning a process, so this asks the port who is there,
-    sends SIGTERM (never SIGKILL first: the backend has a catalog to checkpoint),
-    and waits for the socket to close.
-    """
-    stopped = 0
-    for service, ready in ((BACKEND, backend_serving), (FRONTEND, frontend_serving)):
+    for service, ready in SERVICES:
         state, evidence = probe(service, ready, root)
         if state == FREE:
             out(f"{service.name} {service.port}：已经是空闲的。")
             continue
-        pid, command = owner(service.host, service.port)
-        if not pid:
-            out(f"{service.name} {service.port}：端口被占用，但查不到 PID（{evidence}），需要手工处理。")
-            continue
-        if int(pid) == os.getpid():
-            out(f"{service.name} {service.port}：占用者就是本进程，跳过。")
+        pid, _ = owner(service.host, service.port)
+        if not pid or int(pid) == os.getpid():
+            out(f"{service.name} {service.port}：{'占用者就是本进程，跳过' if pid else f'查不到 PID（{evidence}），请手工处理'}。")
             continue
         out(f"{service.name} {service.port}：向 PID {pid} 发送 SIGTERM（{evidence}）。")
-        try:
-            os.kill(int(pid), signal.SIGTERM)
-        except OSError as error:
-            out(f"  无法停止：{error}")
-            continue
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and port_open(service.host, service.port):
-            time.sleep(0.2)
-        if port_open(service.host, service.port):
-            out(f"  15 秒内没有退出，发送 SIGKILL。")
+        closed = False
+        for sig, timeout in ((signal.SIGTERM, 15), (signal.SIGKILL, 5)):
+            if sig == signal.SIGKILL:
+                out("  15 秒内没有退出，发送 SIGKILL。")
             try:
-                os.kill(int(pid), signal.SIGKILL)
-            except OSError:
-                pass
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and port_open(service.host, service.port):
-                time.sleep(0.2)
-        if port_open(service.host, service.port):
+                _signal_target(int(pid), sig)
+            except OSError as error:
+                if sig == signal.SIGTERM:
+                    out(f"  无法停止：{error}")
+                    closed = None
+                    break
+            if _wait_until(lambda: not port_open(service.host, service.port), timeout):
+                closed = True
+                break
+        if closed is None:
+            continue
+        if not closed:
             out(f"  端口仍在监听，需要手工确认（PID {pid}）。")
         elif not wait_for_exit(pid):
             out(f"  端口已释放，但 PID {pid} 仍在退出，稍等再启动。")
         else:
             out(f"  已停止，端口 {service.port} 释放，进程已退出。")
-            stopped += 1
     return 0
 
 
-# -- the catalog -------------------------------------------------------------
-
 def catalog_holder(path: Path) -> str | None:
-    """The pid holding the catalog lock, or ``None`` when the file is free.
-
-    Opening the file read-only is the probe because it is the same path the
-    backend takes: a writer holds an exclusive lock, so a read-only attach
-    fails with the same ``Conflicting lock`` error.  A missing file is free —
-    the backend creates it.
-    """
     if not path.exists():
         return None
     try:
         import duckdb
-    except ImportError:
-        return None
-    try:
         duckdb.connect(str(path), read_only=True).close()
         return None
-    except duckdb.Error as error:
+    except ImportError:
+        return None
+    except Exception as error:
         text = str(error)
         if "lock" not in text.lower():
-            return None                 # not contention; let the backend report it
+            return None
         match = re.search(r"PID (\d+)", text)
         return match.group(1) if match else "?"
 
 
 def require_catalog(path: Path) -> None:
-    """Refuse to start the backend while another process owns the catalog.
-
-    DuckDB is embedded: a writer takes an exclusive lock and a second process
-    cannot attach at all — not even read-only. Nothing else opens the file now
-    that backtests and collections run inside the backend, so a busy catalog
-    means a migration tool, and waiting for it would be waiting on a person.
-    """
-    pid = catalog_holder(path)
-    if pid is None:
+    if (pid := catalog_holder(path)) is None:
         return
     holder = describe(pid)
     raise RuntimeError(
@@ -385,78 +332,57 @@ def require_catalog(path: Path) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="lianghua-dev")
-    parser.add_argument("--status", action="store_true",
-                        help="只报告两个端口的真实状态，不启动任何东西")
-    parser.add_argument("--stop", action="store_true",
-                        help="停止这两个端口上的服务（SIGTERM，等它退出）")
-    parser.add_argument("--ephemeral-ok", action="store_true",
-                        help="明知父进程是临时会话仍然启动（服务会随会话失效）")
+    parser.add_argument("--status", action="store_true", help="只报告两个端口的真实状态")
+    parser.add_argument("--stop", action="store_true", help="停止两个端口上的服务（SIGTERM，等退出）")
+    parser.add_argument("--restart", action="store_true", help="先停掉现有服务再重新启动")
+    parser.add_argument("--ephemeral-ok", action="store_true", help="允许在临时会话中启动")
     options = parser.parse_args(argv)
 
-    root = Path.cwd()
+    root, web = Path.cwd(), Path.cwd() / "frontend" / "web"
     if options.status:
         return status(root)
-
-    web = root / "frontend" / "web"
     if not (root / "pyproject.toml").is_file() or not (web / "package.json").is_file():
         print("请在 lianghua 项目根目录运行。", file=sys.stderr)
         return 1
     if options.stop:
         return stop(root)
-
-    markers = ephemeral_markers()
-    if markers and not options.ephemeral_ok:
-        # The failure this prevents is not hypothetical: a backend started from
-        # an agent task kept its socket after the task's credential expired, so
-        # every later request failed inside a process that looked alive, and the
-        # only visible symptom was vite's overlay. A long-lived server belongs
-        # to a supervisor that outlives a task.
-        print("拒绝在临时会话里启动常驻服务。\n"
-              f"  检测到：{', '.join(markers)}\n"
-              "  这样的父进程结束后，子进程会保留端口却失去读写文件的能力——看起来在跑，实际全是报错。\n"
-              "  请在自己的终端里运行 uv run lianghua-dev；确实要临时验证就加 --ephemeral-ok。",
-              file=sys.stderr)
+    if options.restart:
+        stop(root)
+    if (markers := ephemeral_markers()) and not options.ephemeral_ok:
+        print(f"拒绝在临时会话里启动常驻服务（检测到：{', '.join(markers)}）。\n"
+              "  请在终端里运行 uv run lianghua-dev；临时验证请加 --ephemeral-ok。", file=sys.stderr)
         return 2
 
-    processes = []
-    backend_command = [sys.executable, "-m", "uvicorn", "dev:create_app",
-                       "--factory", "--host", "127.0.0.1", "--port", "8000"]
-    frontend_command = ["npm", "--prefix", str(web), "run", "dev", "--", "--strictPort"]
-
-    def stop_signal(signum, frame):
+    processes: list[subprocess.Popen] = []
+    backend_cmd = [sys.executable, "-m", "uvicorn", "dev:create_app",
+                   "--factory", "--host", "127.0.0.1", "--port", "8000"]
+    def _stop_signal(*_):
         raise KeyboardInterrupt
 
-    previous = signal.signal(signal.SIGTERM, stop_signal)
+    previous = signal.signal(signal.SIGTERM, _stop_signal)
     try:
         state, evidence = probe(BACKEND, backend_serving, root)
         if state == FREE:
-            # One writer, one backend: the catalog must be free before the
-            # backend opens it, and the backend then keeps it for every task.
             require_catalog(root / CATALOG)
             say(1, "数据库已就绪。")
             say(2, "启动后端…")
-            ensure(BACKEND, backend_command, root, processes, backend_serving)
+            ensure(BACKEND, backend_cmd, root, processes, backend_serving)
             say(2, "后端已启动。")
-        else:
-            ensure(BACKEND, backend_command, root, processes, backend_serving)
+        elif state == SERVING:
             say(1, f"数据库已就绪（由正在服务的后端持有：{evidence}）。")
             say(2, "后端已在服务中，复用现有进程。")
+        else:
+            pid, cmd = owner(BACKEND.host, BACKEND.port)
+            raise RuntimeError(impostor_message(BACKEND, evidence, pid, cmd))
         say(3, "启动前端…")
-        started = ensure(FRONTEND, frontend_command, root, processes, frontend_serving)
+        started = ensure(FRONTEND, frontend_command(web), web, processes, frontend_serving)
         say(3, ("前端已启动：" if started else "前端已在服务中，复用：") + "http://127.0.0.1:3000/")
         if not processes:
-            # Nothing was started here, so there is nothing to supervise and
-            # nothing to stop on exit: holding the terminal open would only look
-            # like this process owns services it never started.
             print("两个服务都已在服务中，本进程退出（不会停止它们）。", flush=True)
             return 0
         while True:
             for process in processes:
-                code = process.poll()
-                if code is not None:
-                    # A supervised service that exits ends the launcher with the
-                    # same status, the way any supervisor reports it. Saying so
-                    # out loud matters: silence here looked like a hang.
+                if (code := process.poll()) is not None:
                     print(f"有一个服务已退出（退出码 {code}），本进程随之结束。", flush=True)
                     return code
             time.sleep(0.2)
@@ -468,15 +394,7 @@ def main(argv=None) -> int:
     finally:
         interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        for process in processes:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-        for process in processes:
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+        stop_processes(processes)
         signal.signal(signal.SIGINT, interrupt)
         signal.signal(signal.SIGTERM, previous)
 
