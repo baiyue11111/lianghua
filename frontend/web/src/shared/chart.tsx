@@ -1,33 +1,33 @@
-import type {ComponentProps, Ref} from 'react';
-// `echarts-for-react` already ships a default export, but it pulls in the full
-// echarts bundle. The core entry takes the echarts module as a prop, which is
-// how the registration list above becomes the only thing that ships. The `esm/`
-// build is used directly: `lib/` is CommonJS and resolves to a namespace object
-// rather than a component under an ESM bundler.
-import Core from 'echarts-for-react/esm/core';
-import * as echarts from 'echarts/core';
-import {BarChart, CandlestickChart, LineChart} from 'echarts/charts';
-import {
-  AxisPointerComponent, DataZoomComponent, GridComponent,
-  LegendComponent, MarkLineComponent, TooltipComponent,
-} from 'echarts/components';
-import {CanvasRenderer} from 'echarts/renderers';
+import {useEffect, useEffectEvent, useRef, useState} from 'react';
+import type {ECharts, EChartsCoreOption} from 'echarts/core';
 
-// Every chart on every page draws from one registration list, so the bundle
-// carries the three series types and six components actually used instead of
-// all of echarts. Using a new option feature means adding it here.
-echarts.use([
-  LineChart, BarChart, CandlestickChart,
-  GridComponent, TooltipComponent, LegendComponent,
-  DataZoomComponent, AxisPointerComponent, MarkLineComponent,
-  CanvasRenderer,
-]);
+export default function Chart({option, height = 300}: {option: EChartsCoreOption; height?: number | string}) {
+  const host = useRef<HTMLDivElement>(null);
+  const chart = useRef<ECharts | null>(null);
+  const [failed, setFailed] = useState(false);
+  const draw = useEffectEvent(() => chart.current?.setOption(option, true));
 
-type Props = Omit<ComponentProps<typeof Core>, 'echarts'>;
+  useEffect(() => {
+    const node = host.current!;
+    const observer = new ResizeObserver(() => {
+      const view = chart.current;
+      if (view && (view.getWidth() !== node.clientWidth || view.getHeight() !== node.clientHeight)) view.resize();
+    });
+    let active = true;
+    import('./echarts').then(({init}) => {
+      if (!active) return;
+      chart.current = init(node);
+      observer.observe(node);
+      draw();
+    }).catch(() => { if (active) setFailed(true); });
+    return () => {
+      active = false;
+      observer.disconnect();
+      chart.current?.dispose();
+      chart.current = null;
+    };
+  }, []);
+  useEffect(() => { draw(); }, [option]);
 
-/** The chart instance, for callers that drive it through `dispatchAction`. */
-export type ChartHandle = Core;
-
-export default function Chart({ref, ...rest}: Props & {ref?: Ref<Core>}) {
-  return <Core echarts={echarts} {...rest} ref={ref}/>;
+  return <div ref={host} style={{height}}>{failed && <span role="alert">图表加载失败</span>}</div>;
 }

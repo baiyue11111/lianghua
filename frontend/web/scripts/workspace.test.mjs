@@ -189,6 +189,9 @@ test('the run page sends one trimmed server configuration path after submission'
   serverForm.props.onSubmit({preventDefault(){}});
   await settle();
   assert.deepEqual(f.calls,[{operation:'cli.backtest',data:{config:'/server/config.json'}}]);
+  assert.match(f.render().html,/batch/);
+  find(f.render(),'配置文件路径').onChange({target:{value:'/other.json'}});
+  assert.doesNotMatch(f.render().html,/batch/);
  }finally{go({name:'market'});f.core.dispose()}
 });
 
@@ -224,7 +227,8 @@ test('the sidebar lists destinations, and creating or opening a run is not one',
   assert.match(tree.html,/行情/);assert.match(tree.html,/中控台/);
   assert.doesNotMatch(tree.html,/数据审核|数据同步|营销/);
   assert.equal(f.calls.length,0);
-  nav.find(node=>node.props['data-od-id']==='nav-radar').props.onClick();
+  assert.deepEqual(nav.map(n=>n.props.href),['#/paper','#/market','#/strategies','#/radar','#/data']);
+  go({name:'radar'});
   assert.deepEqual(routeNow(),{name:'radar'});
   assert.match(f.render().html,/<h1>雷达<\/h1>/);
   const dailyLink=find(f.render(),'国家队入场');
@@ -259,20 +263,22 @@ test('the strategy list is sorted, searchable and paged by facts the archive can
  const runs=[run('a1','alpha'),run('a2','alpha'),run('a3','alpha'),run('b1','beta')];
  const f=fixture({'research.runs':{items:runs,total:4},'backtest.strategies':catalog});
  try{
-  await f.read('apple:archives','research.runs',{limit:1000});await f.read('apple:catalog','backtest.strategies');
+  await f.read('apple:archives','research.runs',{limit:2000});await f.read('apple:catalog','backtest.strategies');
   // Default order is attempt count, descending: the strategy you actually use
   // is the one at the top, and the order is a stated fact, not an accident.
   router.go({name:'strategies',list:{...router.DEFAULT_LIST}},true);
   let tree=f.render();
   assert.ok(tree.html.indexOf('甲策略')<tree.html.indexOf('乙策略'),'more attempts first');
-  assert.match(tree.html,/点一行进入策略详情/);
+  assert.doesNotMatch(tree.html,/点一行进入策略详情/);
+  find(tree,'甲策略').onClick({stopPropagation(){}});
+  assert.deepEqual(router.routeNow(),{name:'strategy',key:'alpha'});
   assert.doesNotMatch(tree.html,/最近一次/,'no column claims a recency the archive cannot prove');
 
   // Searching by name narrows the list without losing the other strategy's data.
   router.go({name:'strategies',list:{...router.DEFAULT_LIST,q:'乙'}},true);
   tree=f.render();
   assert.doesNotMatch(tree.html,/甲策略/);assert.match(tree.html,/乙策略/);
-  assert.match(tree.html,/1 个策略/);
+  assert.match(tree.html.replaceAll('<!-- -->',''),/1 个策略/);
 
   // An address that matches nothing says so instead of showing everything.
   router.go({name:'strategies',list:{...router.DEFAULT_LIST,q:'不存在的策略'}},true);
@@ -286,7 +292,7 @@ test('a screen addressed at an object that is not there says so, and shows nothi
  const spec={strategy_id:'alpha',module:'plugins.alpha',name:'甲策略',description:'规则',defaults:{},parameters:[]};
  const f=fixture({'research.runs':{items:[run('a1','alpha')],total:1},'backtest.strategies':{items:[spec]}});
  try{
-  await f.read('apple:archives','research.runs',{limit:1000});await f.read('apple:catalog','backtest.strategies');
+  await f.read('apple:archives','research.runs',{limit:2000});await f.read('apple:catalog','backtest.strategies');
   // A stale or wrong strategy address must not resolve to "the first strategy":
   // that would put another object's numbers under this address.
   router.go({name:'strategy',key:'gone'},true);
@@ -560,4 +566,65 @@ test('radar uses the latest daily date and full intraday basket even on a quiet 
   await settle();
   assert.deepEqual(f.calls.at(-1),{operation:'radar.intraday',data:{day}});
  }finally{go({name:'market'});f.core.dispose()}
+});
+
+test('paper distinguishes an absent reserve from zero and shows sub-percent chart ticks',async()=>{
+ for(const [reserved_cash,expected] of [[undefined,'未提供'],['0','¥0'],['1921.88','¥1,921.88']]){
+  const submission={at:'2026-12-18T09:30:00+08:00',orders:[],cancelled:[]};
+  if(reserved_cash!==undefined)submission.reserved_cash=reserved_cash;
+  const row={at:'2026-12-18',source:'no_execution',equity:1000,cash:1000,positions:{},trades:[],
+   executed_plan:{next_session:'2026-12-18',orders:[],submission}};
+  const f=fixture({'paper.report':{rows:[{at:'2026-12-17',equity:1010},row],today:row,plan:null}});
+  try{
+   go({name:'paper'});await f.read('apple:paper','paper.report');
+   const tree=f.render(),html=tree.html.replaceAll('<!-- -->','');
+   assert.ok(html.includes('提交时冻结 '+expected));
+   assert.ok(html.includes('当时冻结 '+expected));
+   assert.doesNotMatch(html,/NaN/);
+   const tick=tree.nodes.find(n=>n.props.option).props.option.yAxis.axisLabel.formatter;
+   assert.deepEqual([0.998,1,1.002].map(tick),['-0.2%','0%','0.2%']);
+  }finally{go({name:'market'});f.core.dispose()}
+ }
+});
+
+test('a reconnecting console keeps the last snapshot without claiming a live connection',()=>{
+ const f=fixture({},{status:'retrying',value:{at:Date.now()/1000,modules:[]}});
+ try{
+  go({name:'data'});
+  const html=f.render().html;
+  assert.match(html,/重连中/);
+  assert.doesNotMatch(html,/状态流正常|stream-dot live/);
+ }finally{go({name:'market'});f.core.dispose()}
+});
+
+test('market cards give the dates for their return and a deep link uses its own bars before lookup',async()=>{
+ const f=fixture({'research.benchmark':{points:[{at:'2013-01-02',close:2},{at:'2026-12-17',close:6}]},
+  'data.bars':{dates:['2026-12-17'],candles:[[20,23,18,24]],volumes:[100]}});
+ try{
+  go({name:'market',code:'sh.600984'});
+  await f.read('apple:market:slotA','research.benchmark',{id:'nasdaq_composite'});
+  await f.read('apple:market:bars','data.bars',{code:'sh.600984',freq:'日',adj:'不复权'});
+  const tree=f.render();
+  assert.match(tree.html.replaceAll('<!-- -->',''),/2013-01-02 – 2026-12-17/);
+  assert.match(tree.html,/\+200%/);
+  assert.match(tree.html,/detail-price num">23</);
+  assert.equal(tree.nodes.find(n=>n.props.option).props.option.series[0].type,'candlestick');
+ }finally{go({name:'market'});f.core.dispose()}
+});
+
+test('factor configuration crosses the display boundary only with valid choices', async()=>{
+ const f=fixture({'paper.select':{active:{},archives:[]}});
+ const input={action:'configure_factors',reason:'ui_factor_config',factors:['a','b'],
+  weight_method:'dynamic_ridge',positions:15,ridge_halflife:90};
+ const send=data=>f.read('test:selection','paper.select',data);
+ try{
+  for(const change of [{factors:[]},{factors:['a','a']},{positions:3},{ridge_halflife:2.1},{unexpected:true}]){
+   await send({...input,...change});
+  }
+  assert.deepEqual(f.calls,[]);
+  await send(input);
+  await send({action:'reset'});
+  await send({action:'rollback',archive_id:'prior'});
+  assert.deepEqual(f.calls.map(c=>c.data),[input,{action:'reset'},{action:'rollback',archive_id:'prior'}]);
+ }finally{f.core.dispose()}
 });

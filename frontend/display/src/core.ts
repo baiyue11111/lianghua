@@ -70,7 +70,7 @@ export function createDisplay(options:Options) {
   if(operations.size!==options.operations.length)throw Error('重复操作注册');
   const registry=new Ajv({strict:false});addFormats(registry);
   for(const [id,body] of Object.entries(options.schemas))registry.addSchema(body,id);
-  const checks=new Map(Object.keys(options.schemas).map(id=>[id,registry.getSchema(id)!]));
+  const checkFor=(id:string)=>Object.hasOwn(options.schemas,id)?registry.getSchema(id):undefined;
   const controller=new AbortController();
   const listeners=new Set<()=>void>();
   const pending=new Map<string,{id:string;revision:number}>();
@@ -100,7 +100,7 @@ export function createDisplay(options:Options) {
   function accept(message:UiMessage,spec?:Operation){
     if(!validateWire('UiMessage',message))throw Error('消息不符合公共协议');
     if(spec&&!spec.response_schemas.includes(message.schema))throw Error('未注册响应 schema');
-    const check=checks.get(message.schema);
+    const check=checkFor(message.schema);
     if(!check||!check(message.data))throw Error('响应正文不符合注册 schema');
     if(message.kind==='problem'&&!validateWire('UiProblem',message.data))throw Error('问题正文不符合协议');
     if(message.kind==='custom'&&!options.handlers?.[message.type])throw Error('未注册自定义类型');
@@ -130,7 +130,7 @@ export function createDisplay(options:Options) {
     try {
       data=spec.prepare?spec.prepare(action.data??null):action.data??null;
       assertJson(data);
-      const check=checks.get(spec.input_schema);
+      const check=checkFor(spec.input_schema);
       if(!check||!check(data))throw Error('输入不符合注册 schema');
     }catch(reason){fail(target,'invalid_input',String(reason));return state;}
     const identity=JSON.stringify(data,(_name,value)=>value&&typeof value==='object'&&!Array.isArray(value)?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b))):value);
@@ -147,7 +147,7 @@ export function createDisplay(options:Options) {
         const nested=operations.get(operation);
         if(!nested||nested.execute)throw Error('未注册后端操作');
         assertJson(data);
-        if(!checks.get(nested.input_schema)?.(data))throw Error('输入不符合注册 schema');
+        if(!checkFor(nested.input_schema)?.(data))throw Error('输入不符合注册 schema');
         const child:UiRequest={request_id:id(),operation,schema:nested.input_schema,data};
         const replies=await options.backend!.send(child);
         if(!Array.isArray(replies)||replies.some(m=>m.correlation_id!==child.request_id))throw Error('响应标识与请求不匹配');

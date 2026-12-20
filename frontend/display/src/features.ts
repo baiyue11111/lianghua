@@ -63,12 +63,15 @@ const defs:Record<string,{input:object;mode?:'write';changes?:Operation['changes
  // and the page polls paper.report: a slow replay never decides a day.
  'paper.advance':{input:object({config:text,end:text},['config']),mode:'write'},
  'paper.selection':{input:object()},
- 'paper.select':{input:{type:'object',properties:{
-   action:text,
-   archive_id:text,
-   reason:text,
-   strategies:{type:'array',items:{type:'object',properties:{module:text,config:{type:['string','null']},weight:{type:'number'},weight_source:text},required:['module'],additionalProperties:false}},
- },required:['action'],additionalProperties:false},mode:'write'},
+ 'paper.select':{mode:'write',input:{oneOf:[
+   object({action:{enum:['switch','rollback','reset']},archive_id:text,reason:text,
+     strategies:{type:'array',items:object({module:text,config:{type:['string','null']},weight:{type:'number'},weight_source:text},['module'])}},['action']),
+   object({action:{const:'configure_factors'},reason:text,
+     factors:{type:'array',items:{type:'string',minLength:1},minItems:1,uniqueItems:true},
+     weight_method:{enum:['dynamic_ridge','rolling_ic','equal']},
+     ridge_halflife:{type:'integer',minimum:10,maximum:1000},positions:{type:'integer',minimum:5,maximum:200}},
+     ['action','factors','weight_method','ridge_halflife','positions']),
+ ]}},
  'paper.reconcile':{input:object({dry_run:boolean,allocator:text,max_pillars:{type:'integer',minimum:1,maximum:10}},[]),mode:'write'},
  'collection.describe':{input:object()},
  'collection.inspect':{input:object({source_id:text,codes:{type:'array',items:text},start:text,end:text,fields:{type:'array',items:text}},['source_id'])},

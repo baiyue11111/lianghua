@@ -15,8 +15,17 @@ export function day(value:unknown):string{
  const candidate=match[0].slice(0,10),d=new Date(candidate+'T00:00:00Z');
  return !Number.isNaN(d.valueOf())&&d.toISOString().slice(0,10)===candidate?candidate:missing;
 }
+const formats = new Map<number, Intl.NumberFormat>();
 export function number(value:unknown,digits=2):string{
- if(typeof value==='number')return Number.isFinite(value)?new Intl.NumberFormat('en-US',{maximumFractionDigits:digits}).format(value):missing;
+ if(typeof value==='number'){
+  if(!Number.isFinite(value))return missing;
+  let format=formats.get(digits);
+  if(!format){
+   format=new Intl.NumberFormat('en-US',{maximumFractionDigits:digits});
+   formats.set(digits,format);
+  }
+  return format.format(value);
+ }
  if(typeof value!=='string')return missing;
  const parts=/^(-?)(\d+)(?:\.(\d+))?$/.exec(value.trim());
  if(!parts)return missing;

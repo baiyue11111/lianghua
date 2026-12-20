@@ -1,13 +1,13 @@
 import {useEffect, useMemo} from 'react';
-import ReactECharts from '../shared/chart';
+import Chart from '../shared/chart';
 import type {Run, RunDetail, StrategyCatalog, BenchmarkSpec, BenchmarkSeries} from '@display/research/port';
 import {useValue, useOperation} from '../interaction/model';
 import {strategyGroups} from '../research/groups';
 import {attemptNames, configuration, resultMetrics} from '../research/model';
 import {amount, day, errorMessage, number, percent, record, security, status as statusText, text} from '../shared/format';
-import {go} from '../app/router';
+import {DEFAULT_LIST, go} from '../app/router';
 import {ARCHIVE_QUERY} from './queries';
-import {Card, DataTable, Empty, KV, Metric, Notice, PageHead, Tabs, Tag} from './ui';
+import {Card, DataTable, Empty, KV, Metric, Notice, PageHead, Segmented, Tag} from './ui';
 import {GatePipeline} from './GatePipeline';
 import type {GateStep} from './GatePipeline';
 import {firstError} from './summary';
@@ -81,14 +81,14 @@ function equityOption(detail: RunDetail, overlay: (number | null)[]) {
     tooltip: {trigger: 'axis', textStyle: {fontSize: 12}},
     legend: overlay.length ? {data: ['策略权益', '基准对照'], right: 10, top: 0, textStyle: {fontSize: 11}} : undefined,
     xAxis: {type: 'category' as const, data: detail.equity.map(item => day(item.at)),
-      axisLine: {lineStyle: {color: '#e8e8ed'}}, axisTick: {show: false}, axisLabel: {color: '#a1a1a6', fontSize: 10}},
+      axisLine: {lineStyle: {color: '#e8e8ed'}}, axisTick: {show: false}, axisLabel: {color: '#63636b', fontSize: 10}},
     yAxis: {type: 'value' as const, scale: true, axisLine: {show: false}, axisTick: {show: false},
-      splitLine: {lineStyle: {color: '#f2f2f5'}}, axisLabel: {color: '#a1a1a6', fontSize: 10}},
+      splitLine: {lineStyle: {color: '#f2f2f5'}}, axisLabel: {color: '#63636b', fontSize: 10}},
     series: [
       {name: '策略权益', type: 'line' as const, showSymbol: false, data: points,
         lineStyle: {color: '#0071e3', width: 2}, areaStyle: {color: 'rgba(0,113,227,.08)'}},
       ...(overlay.length ? [{name: '基准对照', type: 'line' as const, showSymbol: false, data: overlay,
-        lineStyle: {color: '#a1a1a6', width: 1.4, type: 'dashed' as const}}] : []),
+        lineStyle: {color: '#63636b', width: 1.4, type: 'dashed' as const}}] : []),
     ],
   };
 }
@@ -134,13 +134,17 @@ export default function Result({runId}: {runId: string}) {
   const validation = useOperation<Validation>('apple:result:validation', 'research.validation',
     {id: runId}, (tab === 'overview' || tab === 'validation') && !!runId, true, {fresh: 60_000});
   const check = validation.value;
+  const gates = check?.gates;
+  const verdict = !gates?.length ? null : gates.some(g => g.status === 'fail') ? <Tag tone="red">门禁未通过</Tag>
+    : gates.some(g => g.status === 'warn') ? <Tag tone="amber">门禁需关注</Tag>
+      : gates.every(g => g.status === 'pass') ? <Tag tone="green">门禁全部通过</Tag> : <Tag>门禁未完成</Tag>;
   const metrics = value ? resultMetrics(value) : [];
   const error = firstError(archives.error, plugins.error, detail.error, bench.error, validation.error);
 
   // Paging belongs to the run you are reading, not to the tab it sat in.
   useEffect(() => { setOffset(0); }, [runId, setOffset]);
 
-  const trades = (value?.trades ?? []).map(row => {
+  const trades = useMemo(() => (tab === 'trades' ? value?.trades ?? [] : []).map(row => {
     const item = record(row);
     return {
       at: day(item.trade_date), symbol: security(item.symbol),
@@ -149,36 +153,26 @@ export default function Result({runId}: {runId: string}) {
       fee: amount(item.commission), tax: amount(item.stamp_duty), transfer: amount(item.transfer_fee),
       state: statusText(item.status),
     };
-  });
-  const overlay = value ? alignBenchmark(value.equity, bench.value) : [];
-  const option = value && value.equity.length ? equityOption(value, overlay) : null;
-  const tradesTotal = value?.trades_total ?? trades.length;
-  const back = () => go(group ? {name: 'strategy', key: group.key} : {name: 'strategies', list: {q: '', status: 'all', sort: 'runs', order: 'desc', page: 1}});
+  }), [tab, value]);
+  const overlay = useMemo(() => value ? alignBenchmark(value.equity, bench.value) : [], [value, bench.value]);
+  const option = useMemo(() => value?.equity.length ? equityOption(value, overlay) : null, [value, overlay]);
+  const tradesTotal = value?.trades_total ?? value?.trades.length ?? 0;
+  const back = () => go(group ? {name: 'strategy', key: group.key} : {name: 'strategies', list: DEFAULT_LIST});
 
   if (!known) return <>
-    <PageHead eyebrow="Run" title={loading ? '回测结果' : '这次回测不在存档中'}
+    <PageHead title={loading ? '回测结果' : '这次回测不在存档中'}
       subtitle={loading ? '读取存档中' : `没有在存档里找到 ${text(runId) ?? runId}`}
-      actions={<button className="btn" type="button" onClick={() => go({name: 'strategies', list: {q: '', status: 'all', sort: 'runs', order: 'desc', page: 1}})}>返回策略列表</button>} />
+      actions={<button className="btn" type="button" onClick={() => go({name: 'strategies', list: DEFAULT_LIST})}>返回策略列表</button>} />
     {loading ? <Card><Empty busy>读取存档…</Empty></Card>
       : <Card><Empty>这个地址没有对应的存档。回测可能已被清理，或者链接已经过期。</Empty></Card>}
     {error && <Notice tone="error">{errorMessage(error)}</Notice>}
   </>;
 
   return <>
-    <PageHead eyebrow="Run" title={group?.spec ? (text(group.spec.name) ?? '策略') : '已移除策略'}
+    <PageHead title={group?.spec ? (text(group.spec.name) ?? '策略') : '已移除策略'}
       subtitle={<>
-        {names.get(runId) ?? '一次尝试'} · {group?.runs.length ?? 0} 次尝试中的一次
-        {value && <> · <Tag tone={
-          check?.gates?.length
-            ? (check.gates.some(g => g.status === 'fail') ? 'red'
-              : check.gates.some(g => g.status === 'warn') ? 'amber' : 'green')
-            : (value.status === 'complete' ? 'green' : 'blue')
-        }>{
-          check?.gates?.length
-            ? (check.gates.some(g => g.status === 'fail') ? '门禁未通过'
-              : check.gates.some(g => g.status === 'warn') ? '门禁需关注' : '门禁全部通过')
-            : statusText(value.status)
-        }</Tag></>}
+        共 {group?.runs.length} 次尝试
+        {value && <> · {verdict ?? statusText(value.status)}</>}
       </>}
       actions={<>
         <button className="btn" type="button" onClick={back}>返回策略详情</button>
@@ -191,13 +185,11 @@ export default function Result({runId}: {runId: string}) {
         onChange={event => go({name: 'run', id: event.target.value})}>
         {runs.map(item => <option key={item.id} value={item.id}>{names.get(item.id) ?? '尝试'}</option>)}
       </select>
-      <span className="faint" style={{fontSize: 11}}>这个策略共有 {runs.length} 次配置尝试</span>
+      <Segmented<ResultTab> label="结果分区" value={tab} onChange={setTab} options={[
+        {value: 'overview', label: '概览'}, {value: 'config', label: '配置详情'},
+        {value: 'trades', label: '成交记录'}, {value: 'validation', label: '过拟合检验'}, {value: 'limits', label: '数据限制'},
+      ]} />
     </div>
-
-    <Tabs<ResultTab> label="结果分区" value={tab} onChange={setTab} options={[
-      {value: 'overview', label: '概览'}, {value: 'config', label: '配置详情'},
-      {value: 'trades', label: '成交记录'}, {value: 'validation', label: '过拟合检验'}, {value: 'limits', label: '数据限制'},
-    ]} />
 
     {error && <Notice tone="error">{errorMessage(error)}</Notice>}
 
@@ -206,19 +198,19 @@ export default function Result({runId}: {runId: string}) {
         {metrics.map(item => <Card key={item.name}><Metric label={item.name} value={item.value} small /></Card>)}
         {!metrics.length && <Card><Metric label="结果" value="读取中" small /></Card>}
       </div>
-      {!!check?.gates?.length && (
+      {!!gates?.length && (
         <div style={{marginBottom: 18}}>
-          <GatePipeline steps={check.gates} running={validation.status === 'pending'} />
+          <GatePipeline steps={gates} running={validation.status === 'pending'} />
         </div>
       )}
-      <div className="grid" style={{gridTemplateColumns: 'minmax(0, 1.6fr) minmax(0, 1fr)', alignItems: 'start'}}>
+      <div className="grid split">
         <Card title="权益曲线" hint={value?.equity_sampling ? '序列经过抽样' : `${value?.equity.length ?? 0} 个观测`}
           extra={<select className="input" aria-label="基准对照" style={{width: 150}} value={benchId}
             onChange={event => setBenchId(event.target.value)}>
             <option value="">不对比基准</option>
             {(benchmarks.value ?? []).map(item => <option key={item.id} value={item.id}>{text(item.name) ?? '指数'}</option>)}
           </select>}>
-          {option ? <ReactECharts option={option} style={{height: 300, width: '100%'}} notMerge />
+          {option ? <Chart option={option} />
             : <Empty busy={detail.status === 'pending'}>暂无权益序列</Empty>}
           {/* A missing benchmark line is a fact the reader has to know about.
               Hiding it leaves them comparing an absent series to nothing. */}
@@ -234,12 +226,9 @@ export default function Result({runId}: {runId: string}) {
       </div>
     </>}
 
-    {tab === 'config' && <Card title="配置详情 · effective_config">
+    {tab === 'config' && <Card title="配置详情">
       {value ? <KV items={configuration(value, group?.spec, plugins.value)} />
         : <Empty busy={detail.status === 'pending'}>读取中</Empty>}
-      <div className="faint" style={{marginTop: 14, fontSize: 11}}>
-        参数与配置按展示模型转换为业务名称，机器标识、哈希和运行 ID 不进入视图。
-      </div>
     </Card>}
 
     {tab === 'trades' && <Card flush title="成交记录" hint={`${tradesTotal} 笔`}
@@ -249,7 +238,7 @@ export default function Result({runId}: {runId: string}) {
         </span>
         <button className="btn sm" type="button" disabled={offset === 0}
           onClick={() => setOffset(Math.max(0, offset - 50))}>上一页</button>
-        <button className="btn sm" type="button" disabled={!value || trades.length < 50}
+        <button className="btn sm" type="button" disabled={!value || (value.trades_total == null ? trades.length < 50 : offset + trades.length >= tradesTotal)}
           onClick={() => setOffset(offset + 50)}>下一页</button>
       </div>}>
       <DataTable columns={[

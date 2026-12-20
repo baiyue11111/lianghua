@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useState} from 'react';
 import {useOperation} from '../interaction/model';
 import {go, href} from '../app/router';
 import {errorMessage, missing, number} from '../shared/format';
@@ -395,8 +395,7 @@ export function RadarOverview() {
   };
 
   return <section data-od-id="radar-page">
-    <PageHead eyebrow="Signal" title="雷达"
-      subtitle="按决策域合并的 5 组信号雷达：国家队入场、全球波动与信用、美联储流动性、Polymarket 赔率、国内政策与 A 股温度。"
+    <PageHead title="雷达"
       actions={<button className="btn" type="button" disabled={busy} onClick={refreshAll}>刷新</button>} />
     <div className="radar-cards">
       <Card title={<a className="card-link" href={href({name: 'radarTarget', target: 'daily'})}>国家队入场</a>}
@@ -417,23 +416,17 @@ export function RadarOverview() {
           })}
         </div>
       </Card>
-      {MACRO_CARDS.map(spec => <MacroCardSlot key={spec.id} spec={spec} forceEpoch={forceEpoch} />)}
+      {MACRO_CARDS.map(spec => <MacroCardSlot key={`${spec.id}-${forceEpoch}`} spec={spec} force={forceEpoch > 0} />)}
     </div>
   </section>;
 }
 
 /** Each merged macro radar loads independently so one slow/blocked feed never hides the other cards. */
-function MacroCardSlot({spec, forceEpoch}: {
+function MacroCardSlot({spec, force}: {
   spec: {id: string; title: string; hint: string};
-  forceEpoch: number;
+  force: boolean;
 }) {
-  const [req, setReq] = useState<{id: string; force?: boolean}>({id: spec.id});
-  const res = useOperation<BoardResult>(`apple:radar:board:${spec.id}`, 'radar.board', req);
-  useEffect(() => {
-    if (forceEpoch === 0) return;
-    if (req.force) void res.invoke({id: spec.id, force: true});
-    else setReq({id: spec.id, force: true});
-  }, [forceEpoch]);
+  const res = useBoard(spec.id, force);
   const card = res.value?.cards?.[0];
   if (card) return <MacroCard card={card} />;
   const pending = res.status === 'pending';
@@ -503,21 +496,23 @@ function MacroCard({card}: {card: MacroCardData}) {
   </Card>;
 }
 
-/** Universal detail page for any merged macro/market radar. */
+function useBoard(id: string, force: boolean) {
+  return useOperation<BoardResult>(`apple:radar:board:${id}`, 'radar.board', force ? {id, force} : {id});
+}
+
 function MacroDetail({id}: {id: string}) {
-  const [req, setReq] = useState<{id: string; force?: boolean}>({id});
-  useEffect(() => { setReq({id}); }, [id]);
-  const res = useOperation<BoardResult>(`apple:radar:board:${id}`, 'radar.board', req);
+  const [forced, setForced] = useState(false);
+  const res = useBoard(id, forced);
   const card = res.value?.cards?.[0];
   const pending = res.status === 'pending';
 
   return <section data-od-id="radar-page">
-    <PageHead eyebrow="Signal" title={card?.title ?? '宏观雷达'}
+    <PageHead title={card?.title ?? '宏观雷达'}
       subtitle={card?.note ?? '正在读取合并指标明细与 40 日趋势…'}
       actions={<>
         <button className="btn sm" type="button" onClick={() => go({name: 'radar'})}>返回雷达</button>
         <button className="btn" type="button" disabled={pending}
-          onClick={() => { if (req.force) void res.invoke({id, force: true}); else setReq({id, force: true}); }}>刷新</button>
+          onClick={() => forced ? void res.invoke() : setForced(true)}>刷新</button>
       </>} />
     <div className="module-summary" role="status">
       <Lamp level={pending ? 'ok' : res.error || !card ? 'error' : macroLamp(card)} active={pending} />
@@ -566,14 +561,11 @@ function MacroDetail({id}: {id: string}) {
 
 // Scan the recent sessions in order, without opening parallel provider sessions.
 function RecentScans({days}: {days: DayVerdict[]}) {
-  const [index, setIndex] = useState(0);
-  const day = days[index]?.date ?? '';
-  const read = useBursts(day);
-  useEffect(() => {
-    if (day && read.status !== 'pending' && (read.value || read.error))
-      setIndex(index + 1);
-  }, [day, index, read.status, read.value, read.error]);
-  return null;
+  const read = useBursts(days[0]?.date ?? '');
+  // An expired result still belongs to the last visit until this read starts.
+  const [expired] = useState(() => read.status !== 'pending' && read.expiresAt <= Date.now() ? read.requestId : undefined);
+  if (days.length <= 1 || read.status === 'pending' || read.requestId === expired || (!read.value && !read.error)) return null;
+  return <RecentScans days={days.slice(1)} />;
 }
 
 export function RadarDetail({id}: {id?: string}) {
@@ -588,12 +580,11 @@ export function RadarDetail({id}: {id?: string}) {
   const abnormal = chosen?.funds.filter(fund => fund.active) ?? [];
 
   return <section data-od-id="radar-page">
-    <PageHead eyebrow="Signal" title="国家队入场"
-      subtitle="日线同步放量与分时集中成交"
+    <PageHead title="国家队入场"
       actions={<>
         <button className="btn sm" type="button" onClick={() => go({name: 'radar'})}>返回雷达</button>
-        <button className="btn sm" type="button"
-          onClick={() => go({name: 'radarTarget', target: 'daily'})}>全部日期</button>
+        {day && <button className="btn sm" type="button"
+          onClick={() => go({name: 'radarTarget', target: 'daily'})}>全部日期</button>}
         <button className="btn" type="button" disabled={pending} onClick={() => void result.invoke()}>刷新</button>
       </>} />
     <div className="module-summary" role="status">
@@ -609,12 +600,12 @@ export function RadarDetail({id}: {id?: string}) {
     {result.value && result.value.available === false && <Notice>数据尚未入库，无法给出每日结论。</Notice>}
 
     {chosen && <Card title={`${chosen.date} · 宽基 ETF`}>
-      <div className="module-summary" role="status">
+      <div className="inline" role="status">
         <Tag tone={intraday.value?.signal ? 'red' : undefined}>{burstSummary(intraday)}</Tag>
         <span>日线 · {chosen.reason}</span>
       </div>
       <div className="muted" style={{fontSize: 12, margin: '12px 0 6px'}}>
-        哪些 ETF 明显异常（{abnormal.length} 只）· 成交额相对近一年所处位置
+        异常 ETF · {abnormal.length} 只
       </div>
       <DataTable<DayFund>
         columns={[
@@ -651,7 +642,9 @@ export function RadarDetail({id}: {id?: string}) {
       {!result.value ? <Empty busy={pending}>{result.error ? '结论读取失败' : '等待读取每日结论'}</Empty>
         : <DataTable<DayVerdict>
             columns={[
-              {label: '日期', render: row => <time dateTime={row.date}>{row.date}</time>},
+              {label: '日期', render: row =>
+                <a className="rowbtn" href={href({name: 'radarTarget', target: row.date})}
+                  onClick={event => event.stopPropagation()}><time dateTime={row.date}>{row.date}</time></a>},
               {label: '分时集中', render: row => <BurstCell day={row.date} />},
               {label: '日线放量', align: 'right', render: row => <Tag tone={row.verdict === 'signal' ? 'red' : undefined}>{row.active_count}/{row.scored}</Tag>},
               {label: '放量 ETF 成交额', align: 'right', render: row => yi(row.total_amount)},
@@ -666,6 +659,6 @@ export function RadarDetail({id}: {id?: string}) {
 export default function Radar({id}: {id?: string}) {
   if (!id) return <RadarOverview />;
   if (id === 'vix') return <MacroDetail id="global_stress" />;
-  if (MACRO_IDS.has(id)) return <MacroDetail id={id} />;
+  if (MACRO_IDS.has(id)) return <MacroDetail key={id} id={id} />;
   return <RadarDetail id={id} />;
 }

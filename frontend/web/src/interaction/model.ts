@@ -33,39 +33,40 @@ export function useValue<T>(target:string,key:string,initial:T|(()=>T)):[T,Dispa
  },[port,target,key,fallback]);
  return [value,set];
 }
-// A page left and returned to is not a page that changed. Two pages reading the
-// same target is not two questions. Both facts are remembered here so a shared
-// read happens once per freshness window instead of once per mount.
-const CACHE=new Map<string,{identity:string;at:number}>();
-const INFLIGHT=new Map<string,string>();
+// The display owns pending requests and immutable responses. A response's age
+// starts when it arrives and ends when its slot is released.
+const received = new WeakMap<object, number>();
 
 export function useOperation<T>(target:string,operation:string,data:unknown={},enabled=true,automatic=true,hint:{fresh?:number}={}){
  const port=useDisplay(),slot=useSlot(target),identity=JSON.stringify(data);
- const fresh=hint.fresh??0, key=target+'\u0000'+operation;
+ const fresh=hint.fresh??0;
  const invoke=useCallback((input?:unknown)=>{
   const body=input===undefined?JSON.parse(identity):input;
-  const started=port.dispatch(action('invoke',target,body,operation));
-  const mark=JSON.stringify(body);INFLIGHT.set(key,mark);
-  void started.finally(()=>{if(INFLIGHT.get(key)===mark)INFLIGHT.delete(key);});
-  return started;
- },[port,target,operation,identity,key]);
+  return port.dispatch(action('invoke',target,body,operation)).then(state=>{
+   const result=state.targets?.[target];
+   const values=result?.values?.[operation];
+   if(Array.isArray(values)&&result?.operations?.[operation]?.status==='succeeded'&&!received.has(values)){
+    received.set(values,Date.now());
+   }
+   return state;
+  });
+ },[port,target,operation,identity]);
  useEffect(()=>{
-  if(!(automatic&&enabled))return;
+  if(!automatic||!enabled)return;
   if(fresh>0){
-   const cached=CACHE.get(key);
-   // Already answered for this exact input, or being answered right now.
-   if(cached?.identity===identity&&Date.now()-cached.at<fresh)return;
-   if(INFLIGHT.get(key)===identity)return;
+   const current=port.snapshot().targets?.[target];
+   const request=current?.operations?.[operation];
+   if(request?.status==='pending'&&JSON.stringify(request.input)===identity)return;
+   const values=current?.values?.[operation];
+   if(request?.status==='succeeded'&&JSON.stringify(request.result_input)===identity&&Array.isArray(values)
+     &&Date.now()-(received.get(values)??0)<fresh)return;
   }
   void invoke();
-  // A shared read keeps its value when the page leaves; a page-local one is
-  // cleared so the next visit starts from the response, not from a leftover.
-  return()=>{if(automatic&&!(fresh>0))void port.dispatch(action('reset',target,{}));};
- },[invoke,enabled,automatic,port,target,key,identity,fresh]);
+  if(!fresh)return()=>{void port.dispatch(action('reset',target,{}));};
+ },[invoke,enabled,automatic,port,target,operation,identity,fresh]);
  const status=slot.operations[operation]?.status??'idle';
  const valid=JSON.stringify(slot.operations[operation]?.result_input)===identity;
  const values=valid?slot.values[operation] as JsonValue[]|undefined:undefined;
- useEffect(()=>{if(values)CACHE.set(key,{identity,at:Date.now()});},[values,identity,key]);
  const requestId=slot.operations[operation]?.request_id??undefined;
  // The core marks an operation unavailable when its declared `requires` check
  // no longer matches the input it was approved for. That flag is the single
@@ -76,7 +77,8 @@ export function useOperation<T>(target:string,operation:string,data:unknown={},e
   ? slot.messages.find(item=>item.correlation_id===requestId&&item.kind!=='problem')
   : undefined;
  return {
-  value:values?.[0] as unknown as T|undefined,status,available,
+  value:values?.[0] as unknown as T|undefined,status,available,requestId,
+  expiresAt:values?(received.get(values)??0)+fresh:0,
   // True when the value on hand was produced by exactly the input the caller is
   // holding now. A view uses it to say "this conclusion is stale" without
   // inventing its own comparison rule.
@@ -86,9 +88,4 @@ export function useOperation<T>(target:string,operation:string,data:unknown={},e
   kind:message?.kind,extensions:message?.extensions,links:message?.links,
   messages:slot.messages,
  };
-}
-
-export function useSession(target:string){
- const port=useDisplay();
- useEffect(()=>()=>{void port.dispatch(action('reset',target,{}));},[port,target]);
 }
