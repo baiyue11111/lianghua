@@ -67,7 +67,6 @@ export function useConsole(enabled = true): ConsoleSnapshot {
       }
     });
     source.addEventListener('error', () => setStatus('retrying'));
-    source.onerror = () => setStatus('retrying');
     return () => source.close();
   }, [enabled, injected]);
 

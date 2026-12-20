@@ -8825,7 +8825,7 @@ function createDisplay(options) {
   const registry = new import__.default({ strict: false });
   (0, import_ajv_formats.default)(registry);
   for (const [id2, body] of Object.entries(options.schemas)) registry.addSchema(body, id2);
-  const checks = new Map(Object.keys(options.schemas).map((id2) => [id2, registry.getSchema(id2)]));
+  const checkFor = (id2) => Object.hasOwn(options.schemas, id2) ? registry.getSchema(id2) : void 0;
   const controller = new AbortController();
   const listeners = /* @__PURE__ */ new Set();
   const pending = /* @__PURE__ */ new Map();
@@ -8857,7 +8857,7 @@ function createDisplay(options) {
   function accept(message, spec) {
     if (!validateWire("UiMessage", message)) throw Error("\u6D88\u606F\u4E0D\u7B26\u5408\u516C\u5171\u534F\u8BAE");
     if (spec && !spec.response_schemas.includes(message.schema)) throw Error("\u672A\u6CE8\u518C\u54CD\u5E94 schema");
-    const check = checks.get(message.schema);
+    const check = checkFor(message.schema);
     if (!check || !check(message.data)) throw Error("\u54CD\u5E94\u6B63\u6587\u4E0D\u7B26\u5408\u6CE8\u518C schema");
     if (message.kind === "problem" && !validateWire("UiProblem", message.data)) throw Error("\u95EE\u9898\u6B63\u6587\u4E0D\u7B26\u5408\u534F\u8BAE");
     if (message.kind === "custom" && !options.handlers?.[message.type]) throw Error("\u672A\u6CE8\u518C\u81EA\u5B9A\u4E49\u7C7B\u578B");
@@ -8897,7 +8897,7 @@ function createDisplay(options) {
     try {
       data = spec.prepare ? spec.prepare(action.data ?? null) : action.data ?? null;
       assertJson(data);
-      const check2 = checks.get(spec.input_schema);
+      const check2 = checkFor(spec.input_schema);
       if (!check2 || !check2(data)) throw Error("\u8F93\u5165\u4E0D\u7B26\u5408\u6CE8\u518C schema");
     } catch (reason) {
       fail(target, "invalid_input", String(reason));
@@ -8924,7 +8924,7 @@ function createDisplay(options) {
         const nested = operations.get(operation);
         if (!nested || nested.execute) throw Error("\u672A\u6CE8\u518C\u540E\u7AEF\u64CD\u4F5C");
         assertJson(data2);
-        if (!checks.get(nested.input_schema)?.(data2)) throw Error("\u8F93\u5165\u4E0D\u7B26\u5408\u6CE8\u518C schema");
+        if (!checkFor(nested.input_schema)?.(data2)) throw Error("\u8F93\u5165\u4E0D\u7B26\u5408\u6CE8\u518C schema");
         const child = { request_id: id(), operation, schema: nested.input_schema, data: data2 };
         const replies = await options.backend.send(child);
         if (!Array.isArray(replies) || replies.some((m) => m.correlation_id !== child.request_id)) throw Error("\u54CD\u5E94\u6807\u8BC6\u4E0E\u8BF7\u6C42\u4E0D\u5339\u914D");
@@ -9143,12 +9143,25 @@ var defs = {
   // and the page polls paper.report: a slow replay never decides a day.
   "paper.advance": { input: object2({ config: text, end: text }, ["config"]), mode: "write" },
   "paper.selection": { input: object2() },
-  "paper.select": { input: { type: "object", properties: {
-    action: text,
-    archive_id: text,
-    reason: text,
-    strategies: { type: "array", items: { type: "object", properties: { module: text, config: { type: ["string", "null"] }, weight: { type: "number" }, weight_source: text }, required: ["module"], additionalProperties: false } }
-  }, required: ["action"], additionalProperties: false }, mode: "write" },
+  "paper.select": { mode: "write", input: { oneOf: [
+    object2({
+      action: { enum: ["switch", "rollback", "reset"] },
+      archive_id: text,
+      reason: text,
+      strategies: { type: "array", items: object2({ module: text, config: { type: ["string", "null"] }, weight: { type: "number" }, weight_source: text }, ["module"]) }
+    }, ["action"]),
+    object2(
+      {
+        action: { const: "configure_factors" },
+        reason: text,
+        factors: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1, uniqueItems: true },
+        weight_method: { enum: ["dynamic_ridge", "rolling_ic", "equal"] },
+        ridge_halflife: { type: "integer", minimum: 10, maximum: 1e3 },
+        positions: { type: "integer", minimum: 5, maximum: 200 }
+      },
+      ["action", "factors", "weight_method", "ridge_halflife", "positions"]
+    )
+  ] } },
   "paper.reconcile": { input: object2({ dry_run: boolean, allocator: text, max_pillars: { type: "integer", minimum: 1, maximum: 10 } }, []), mode: "write" },
   "collection.describe": { input: object2() },
   "collection.inspect": { input: object2({ source_id: text, codes: { type: "array", items: text }, start: text, end: text, fields: { type: "array", items: text } }, ["source_id"]) },

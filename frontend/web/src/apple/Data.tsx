@@ -3,11 +3,11 @@ import type {ReactNode} from 'react';
 import type {Source} from '@display/research/port';
 import {useOperation} from '../interaction/model';
 import {useConsole} from './console';
-import type {ConsoleModule} from './console';
+import type {ConsoleModule, ConsoleState} from './console';
 import {DEFAULT_LIST, go} from '../app/router';
 import {errorMessage, number, text} from '../shared/format';
-import {Card, Lamp, Notice, PageHead} from './ui';
-import {firstError} from './summary';
+import {Card, KV, Lamp, Notice, PageHead, Tag} from './ui';
+import {firstError, summary} from './summary';
 
 const MARKET = '沪深';
 
@@ -80,8 +80,7 @@ function ModuleCard({item, onRefresh, busy, controls}: {
         onClick={open}>进入</button>}
       <button className="btn sm" type="button" disabled={busy}
         aria-label={`刷新${item.label}`} onClick={onRefresh}>刷新</button>
-    </span>}
-    hint={item.detail}>
+    </span>}>
     <div className="module-summary"><Lamp level={item.level} active={active} queued={queued} /> {item.summary}</div>
     {controls}
     {item.facts.length > 0 && <div className="module-facts">
@@ -131,43 +130,96 @@ function ModuleCard({item, onRefresh, busy, controls}: {
   </Card>;
 }
 
-export default function Data() {
+type Issue = {id: string; 问题: string; 可修复: boolean; 动作: string};
+
+function Command({label, operation, data, disabled}: {
+  label: string; operation: string; data: object; disabled?: boolean;
+}) {
+  const request = useOperation('apple:data:' + operation, operation, data, true, false);
+  const pending = request.status === 'pending';
+  return <div className="grid">
+    <button type="button" className="btn sm" disabled={disabled || pending}
+      onClick={() => void request.invoke()}>{label}{pending && '…'}</button>
+    {request.error && <Notice tone="error">{errorMessage(request.error)}</Notice>}
+    {request.matched && <div role="status"><Tag>已响应</Tag>
+      <KV items={summary(request.value, 5)} /></div>}
+  </div>;
+}
+
+function Diagnostics({busy}: {busy: boolean}) {
+  const [sourceId, setSourceId] = useState('');
   const [codes, setCodes] = useState('');
   const [selector, setSelector] = useState('沪深:status');
-  const [command, setCommand] = useState<'status' | 'latest' | 'range' | 'check' | 'doctor'>('status');
+  const [command, setCommand] = useState('status');
+  const [start, setStart] = useState('');
+  const [end, setEnd] = useState('');
+  const sources = useOperation<Source[]>('apple:data:sources', 'collection.sources');
+  const [checking, setChecking] = useState(false);
+  const check = useOperation<{items: Issue[]}>('apple:data:check', 'data.check', {}, checking);
+  const source = sources.value?.find(row => row.id === sourceId);
+  const range = command === 'range';
+  return <fieldset className="adv-body grid" disabled={busy}>
+    <select className="input" aria-label="数据源" value={sourceId} onChange={e => setSourceId(e.target.value)}>
+      <option value="">{sources.status === 'pending' ? '正在读取数据源…' : '选择数据源'}</option>
+      {sources.value?.map(row => <option key={row.id} value={row.id}>{row.name} · {row.id}</option>)}
+    </select>
+    {sources.error && <Notice tone="error">{errorMessage(sources.error)}</Notice>}
+    {source && <>
+      <input className="input" aria-label="证券代码列表" placeholder="证券代码，逗号分隔"
+        value={codes} onChange={e => setCodes(e.target.value)} />
+      <div className="ops-grid" key={source.id}>
+        <Command label="来源抽查" operation="collection.inspect"
+          data={{source_id: source.id, codes: codes.split(/[\s,，]+/).filter(Boolean)}} />
+        <Command label="查询任务" operation="collection.job" disabled={!source.job?.job_id} data={{id: source.job?.job_id}} />
+        <Command label="读取快照" operation="collection.snapshot" data={{id: source.id, offset: 0}} />
+        <Command label="审核证据" operation="collection.evidence" data={{id: source.id, index: 0}} />
+        <Command label="同步来源" operation="collection.sync" data={{id: source.id, input: {}}} />
+        <Command label="开启每 5 分钟调度" operation="collection.schedule"
+          data={{id: source.id, enabled: true, interval_seconds: 300, input: {}}} />
+      </div>
+    </>}
+    <div className="ops-grid">
+      <button className="btn sm" type="button" disabled={check.status === 'pending'}
+        onClick={() => checking ? void check.invoke() : setChecking(true)}>{check.status === 'pending' ? '体检中…' : '数据体检'}</button>
+      <Command label="试合并" operation="collection.merge" data={{dryRun: true}} />
+    </div>
+    {check.error && <Notice tone="error">{errorMessage(check.error)}</Notice>}
+    {check.value?.items.length === 0 && <div role="status">未发现异常</div>}
+    {check.value?.items.map(item => <div key={item.id} className="inline">{item.问题}
+      {item.可修复 && <Command label={item.动作} operation="collection.repair" data={{id: item.id}} />}
+    </div>)}
+    <div className="ops-grid">
+      <select className="input" aria-label="采集命令" value={command} onChange={e => setCommand(e.target.value)}>
+        <option value="status">状态</option><option value="latest">续采</option>
+        <option value="range">区间</option><option value="check">检查</option>
+      </select>
+      <Command label="执行采集命令" operation="collection.run" disabled={range && (!start || !end || start > end)}
+        data={{market: MARKET, command, ...(range && {start, end})}} />
+      {range && <>
+        <input className="input" type="date" aria-label="采集起始日期" value={start} onChange={e => setStart(e.target.value)} />
+        <input className="input" type="date" aria-label="采集截止日期" value={end} onChange={e => setEnd(e.target.value)} />
+      </>}
+      <input className="input" aria-label="CLI 选择器" value={selector} onChange={e => setSelector(e.target.value)} />
+      <Command label="CLI 采集" operation="cli.collect" disabled={!selector.trim()} data={{selector: selector.trim()}} />
+    </div>
+  </fieldset>;
+}
+
+export default function Data() {
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
 
   // Source details belong to the diagnostic controls.
   const consoleState = useConsole();
-  const sources = useOperation<unknown>('apple:data:sources', 'collection.sources', {}, diagnosticsOpen);
-  const refresh = useOperation<unknown>('apple:system:refresh', 'system.console', {}, true, false);
+  const refresh = useOperation<ConsoleState>('apple:system:refresh', 'system.console', {}, true, false);
 
   // Commands remain discrete writes. Nothing here is auto-invoked.
   const setAuto = useOperation('apple:data:setauto', 'collection.set_automatic', {}, true, false);
   const startJob = useOperation('apple:data:start', 'collection.start', {}, true, false);
   const stopJob = useOperation('apple:data:stop', 'collection.stop', {}, true, false);
-  const sync = useOperation<unknown>('apple:data:sync', 'collection.sync', {}, true, false);
-  const schedule = useOperation<unknown>('apple:data:schedule', 'collection.schedule', {}, true, false);
-  const job = useOperation<unknown>('apple:data:job', 'collection.job', {}, true, false);
-  const snapshot = useOperation<unknown>('apple:data:snapshot', 'collection.snapshot', {}, true, false);
-  const evidence = useOperation<unknown>('apple:data:evidence', 'collection.evidence', {}, true, false);
-  const merge = useOperation<unknown>('apple:data:merge', 'collection.merge', {}, true, false);
-  const repair = useOperation<unknown>('apple:data:repair', 'collection.repair', {}, true, false);
-  const inspect = useOperation<unknown>('apple:data:inspect', 'collection.inspect', {}, true, false);
-  const doctor = useOperation<unknown>('apple:data:doctor', 'collection.doctor', {}, true, false);
-  const run = useOperation<unknown>('apple:data:run', 'collection.run', {}, true, false);
-  const cliCollect = useOperation<unknown>('apple:data:clicollect', 'cli.collect', {}, true, false);
-
-  const state = consoleState.value;
+  const stream = consoleState.value;
+  const state = refresh.value && (!stream || refresh.value.at > stream.at) ? refresh.value : stream;
   const busy = [refresh, setAuto, startJob, stopJob].some(item => item.status === 'pending');
-  const error = firstError(sources.error, refresh.error, setAuto.error, startJob.error, stopJob.error);
-  const sourceList: Source[] = (() => {
-    const value = sources.value;
-    if (Array.isArray(value)) return value as Source[];
-    const items = (value as {items?: unknown} | undefined)?.items;
-    return Array.isArray(items) ? items as Source[] : [];
-  })();
-  const selected = sourceList[0]?.id || '';
+  const error = firstError(refresh.error, setAuto.error, startJob.error, stopJob.error);
   const collection = state?.modules.find(item => item.key === 'collection');
   // History lives once, in the right-hand rail. Cards keep current readings.
   const logs = state?.modules.find(item => item.key === 'service')?.events ?? [];
@@ -185,28 +237,13 @@ export default function Data() {
       onClick={() => void stopJob.invoke()}>停止</button>}
   </div> : undefined;
 
-  const diagnostics = [
-    {label: '同步来源', run: () => sync.invoke({id: selected, input: {}}), disabled: !selected},
-    {label: '调度设置', run: () => schedule.invoke({id: selected, enabled: true, interval_seconds: 300, input: {}}), disabled: !selected},
-    {label: '查询任务', run: () => job.invoke({id: selected}), disabled: !selected},
-    {label: '读取快照', run: () => snapshot.invoke({id: selected, offset: 0}), disabled: !selected},
-    {label: '审核证据', run: () => evidence.invoke({id: selected, index: 0}), disabled: !selected},
-    {label: '试合并', run: () => merge.invoke({dryRun: true}), disabled: false},
-    {label: '修复来源', run: () => repair.invoke({id: selected}), disabled: !selected},
-    {label: '来源抽查', run: () => inspect.invoke({source_id: selected, codes: codes.split(/[\s,，]+/).filter(Boolean), start: '', end: ''}), disabled: !selected},
-    {label: '来源诊断', run: () => doctor.invoke({source_id: selected, codes: codes.split(/[\s,，]+/).filter(Boolean), refresh: false}), disabled: !selected},
-    {label: '采集命令', run: () => run.invoke({market: MARKET, command}), disabled: false},
-    {label: 'CLI 采集', run: () => cliCollect.invoke({selector}), disabled: !selector.trim()},
-  ];
-
   return <>
-    <PageHead eyebrow="System" title="中控台"
-      subtitle="模块只归纳自己的状态与问题；所有日志集中在右侧竖列，开关和命令只在明确操作后执行"
+    <PageHead title="中控台"
       actions={<span className="inline stream-status">
-        <span className={`stream-dot ${state ? 'live' : consoleState.status}`} aria-hidden="true" />
+        <span className={`stream-dot ${consoleState.status}`} aria-hidden="true" />
         <span className="faint" style={{fontSize: 12}}
           title="这里显示的是状态推送的时间，各模块数据时间见日志行">
-          {state ? freshness(state.at) : consoleState.status === 'retrying' ? '重连中' : '连接中'}
+          {consoleState.status === 'retrying' ? '重连中' : stream ? freshness(stream.at) : '连接中'}
         </span>
       </span>} />
 
@@ -226,29 +263,7 @@ export default function Data() {
 
     <details className="adv console-adv" onToggle={event => setDiagnosticsOpen(event.currentTarget.open)}>
       <summary>诊断与采集命令（开发入口）</summary>
-      <div className="adv-body">
-        <div className="inline" style={{marginBottom: 14}}>
-          <input className="input" aria-label="证券代码列表" placeholder="证券代码，逗号分隔" style={{width: 190}}
-            value={codes} onChange={event => setCodes(event.target.value)} />
-          <input className="input" aria-label="CLI 选择器" placeholder="沪深:status" style={{width: 170}}
-            value={selector} onChange={event => setSelector(event.target.value)} />
-          <select className="input" aria-label="采集命令" value={command}
-            onChange={event => setCommand(event.target.value as typeof command)}>
-            <option value="status">状态</option><option value="latest">续采</option>
-            <option value="range">区间</option><option value="check">检查</option>
-            <option value="doctor">诊断</option>
-          </select>
-        </div>
-        <div className="ops-grid">
-          {diagnostics.map(item => <div className="op-row" key={item.label}>
-            <button className="btn sm" type="button" disabled={item.disabled || busy}
-              onClick={() => void item.run()}>{item.label}</button>
-          </div>)}
-        </div>
-        <div className="faint" style={{marginTop: 12, fontSize: 11}}>
-          这些是排查入口，不参与实时监控；需要长期留存的结果请用 CLI。
-        </div>
-      </div>
+      {diagnosticsOpen && <Diagnostics busy={busy} />}
     </details>
   </>;
 }

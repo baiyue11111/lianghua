@@ -1,30 +1,22 @@
 import type {ReactNode} from 'react';
 
-export type ViewId = 'paper' | 'market' | 'strategies' | 'result' | 'data' | 'run';
-
-const paths: Record<string, string> = {
+const paths = {
   paper: 'M4 8h16v11H4zM4 8l2-3h12l2 3M8 13h8',
   market: 'M3 17l5-6 4 3 5-8 4 4',
   strategies: 'M4 19V5m0 14h16M8 15v-4m4 4V8m4 7v-6',
   radar: 'M12 12l6-6m2 6a8 8 0 1 1-8-8m4 8a4 4 0 1 1-4-4',
-  result: 'M4 6h16M4 12h10M4 18h7',
   data: 'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zm0 0v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
-  run: 'M8 5l11 7-11 7V5z',
-  refresh: 'M20 11a8 8 0 10-2.3 6M20 5v6h-6',
-  search: 'M11 19a8 8 0 100-16 8 8 0 000 16zm6-2l4 4',
-  plus: 'M12 5v14M5 12h14',
 };
 
-export function Icon({name}: {name: string}) {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d={paths[name] ?? paths.market} /></svg>;
+export function Icon({name}: {name: keyof typeof paths}) {
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d={paths[name]} /></svg>;
 }
 
-export function PageHead({eyebrow, title, subtitle, actions}: {
-  eyebrow?: string; title: string; subtitle?: ReactNode; actions?: ReactNode;
+export function PageHead({title, subtitle, actions}: {
+  title: string; subtitle?: ReactNode; actions?: ReactNode;
 }) {
   return <header className="pagehead">
     <div>
-      {eyebrow && <div className="eyebrow">{eyebrow}</div>}
       <h1>{title}</h1>
       {subtitle && <div className="sub">{subtitle}</div>}
     </div>
@@ -45,13 +37,12 @@ export function Card({title, hint, extra, children, className, flush, id}: {
   </section>;
 }
 
-export function Metric({label, value, tone, foot, small}: {
-  label: string; value: ReactNode; tone?: 'up' | 'down'; foot?: ReactNode; small?: boolean;
+export function Metric({label, value, tone, small}: {
+  label: string; value: ReactNode; tone?: 'up' | 'down'; small?: boolean;
 }) {
   return <div className="metric">
     <div className="label">{label}</div>
     <div className={`value num${small ? ' sm' : ''}${tone ? ' ' + tone : ''}`}>{value}</div>
-    {foot && <div className="foot">{foot}</div>}
   </div>;
 }
 
@@ -66,15 +57,6 @@ export function Segmented<T extends string>({options, value, onChange, label, di
   return <div className="segmented" role="group" aria-label={label} aria-disabled={disabled || undefined}>
     {options.map(option => <button key={option.value} type="button" aria-pressed={value === option.value}
       disabled={disabled} onClick={() => onChange(option.value)}>{option.label}</button>)}
-  </div>;
-}
-
-export function Tabs<T extends string>({options, value, onChange, label}: {
-  options: {value: T; label: string}[]; value: T; onChange: (value: T) => void; label?: string;
-}) {
-  return <div className="tabs" role="tablist" aria-label={label}>
-    {options.map(option => <button key={option.value} type="button" role="tab" aria-selected={value === option.value}
-      onClick={() => onChange(option.value)}>{option.label}</button>)}
   </div>;
 }
 
@@ -148,11 +130,6 @@ export function Lamp({level, active, queued}: {
       : level === 'error' ? '异常' : '空闲'} />;
 }
 
-export function Progress({value, total}: {value: number; total: number}) {
-  const width = total > 0 ? Math.min(100, Math.max(0, (value / total) * 100)) : 0;
-  return <div className="progress"><span style={{width: `${width}%`}} /></div>;
-}
-
 export function Sparkline({points, color = '#0071e3', className = 'spark'}: {
   points: number[]; color?: string; className?: string;
 }) {
@@ -163,8 +140,3 @@ export function Sparkline({points, color = '#0071e3', className = 'spark'}: {
     <polyline points={coords} fill="none" stroke={color} strokeWidth="1.6" vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
   </svg></span>;
 }
-
-export function Field({label, children}: {label: string; children: ReactNode}) {
-  return <label className="field"><span className="lbl">{label}</span>{children}</label>;
-}
-

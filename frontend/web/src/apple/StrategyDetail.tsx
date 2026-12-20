@@ -4,7 +4,7 @@ import {useOperation, useValue} from '../interaction/model';
 import {strategyGroups} from '../research/groups';
 import {attemptNames} from '../research/model';
 import {errorMessage, number, percent, status as statusText, text} from '../shared/format';
-import {go, LIST_PAGE} from '../app/router';
+import {DEFAULT_LIST, go, LIST_PAGE} from '../app/router';
 import {ARCHIVE_QUERY, statusMix, truncated} from './queries';
 import {Card, DataTable, Empty, KV, Metric, Notice, PageHead, Pager, Tag} from './ui';
 import {firstError} from './summary';
@@ -26,9 +26,9 @@ export default function StrategyDetail({strategyKey}: {strategyKey: string}) {
 
   if (!group) {
     return <>
-      <PageHead eyebrow="Strategy" title={loading ? '策略详情' : '策略不在存档中'}
+      <PageHead title={loading ? '策略详情' : '策略不在存档中'}
         subtitle={loading ? '读取存档中' : `没有查到 ${text(strategyKey) ?? strategyKey} 的存档`}
-        actions={<button className="btn" type="button" onClick={() => go({name: 'strategies', list: {q: '', status: 'all', sort: 'runs', order: 'desc', page: 1}})}>返回策略列表</button>} />
+        actions={<button className="btn" type="button" onClick={() => go({name: 'strategies', list: DEFAULT_LIST})}>返回策略列表</button>} />
       {/* A strategy that vanished must say so. Falling back to "the first one"
           would put a different strategy's data under this address. */}
       {loading ? <Card><Empty busy>读取策略中…</Empty></Card>
@@ -47,25 +47,22 @@ export default function StrategyDetail({strategyKey}: {strategyKey: string}) {
   const rows = group.runs.slice((page - 1) * LIST_PAGE, page * LIST_PAGE);
 
   return <>
-    <PageHead eyebrow="Strategy" title={name}
-      subtitle={<>
-        {text(group.spec?.description) ?? (group.spec ? '说明未提供' : '目录中已没有这个策略，以下为存档记录')}
-        {module && <> · <span className="faint">{module}</span></>}
-      </>}
+    <PageHead title={name}
+      subtitle={text(group.spec?.description)}
       actions={<>
-        <button className="btn" type="button" onClick={() => go({name: 'strategies', list: {q: '', status: 'all', sort: 'runs', order: 'desc', page: 1}})}>返回策略列表</button>
+        <button className="btn" type="button" onClick={() => go({name: 'strategies', list: DEFAULT_LIST})}>返回策略列表</button>
         <button className="btn" type="button" disabled={archives.status === 'pending'} onClick={() => void archives.invoke()}>刷新</button>
         <button className="btn primary" type="button" disabled={!module} onClick={() => go({name: 'newRun', module})}>以此策略新建回测</button>
       </>} />
 
     <div className="grid g4" style={{marginBottom: 18}}>
-      <Card><Metric label="配置尝试" value={group.runs.length} foot="存档回测" /></Card>
-      <Card><Metric label="收益中位数" value={percent(group.metrics.total_return?.median)} foot="仅本策略内比较" /></Card>
-      <Card><Metric label="回撤中位数" value={percent(group.metrics.max_drawdown?.median)} foot="仅本策略内比较" /></Card>
-      <Card><Metric label="夏普中位数" value={number(group.metrics.sharpe?.median, 2)} foot="点进任一尝试查看 5 道门禁" /></Card>
+      <Card><Metric label="配置尝试" value={group.runs.length} /></Card>
+      <Card><Metric label="收益中位数" value={percent(group.metrics.total_return?.median)} /></Card>
+      <Card><Metric label="回撤中位数" value={percent(group.metrics.max_drawdown?.median)} /></Card>
+      <Card><Metric label="夏普中位数" value={number(group.metrics.sharpe?.median, 2)} /></Card>
     </div>
 
-    <div className="grid" style={{gridTemplateColumns: 'minmax(0, 1.9fr) minmax(0, 1fr)', alignItems: 'start'}}>
+    <div className="grid split">
       <Card flush title="配置尝试" hint={`${group.runs.length} 次`}>
         <DataTable
           columns={[
@@ -84,7 +81,7 @@ export default function StrategyDetail({strategyKey}: {strategyKey: string}) {
           onPage={next => setOffset((next - 1) * LIST_PAGE)} />
       </Card>
 
-      <div className="grid" style={{gap: 18}}>
+      <div className="grid">
         <Card title="策略定义" hint="来自策略目录">
           {group.spec ? <>
             <KV items={[
@@ -92,9 +89,6 @@ export default function StrategyDetail({strategyKey}: {strategyKey: string}) {
               {name: '模块', value: module || '未提供'},
               {name: '参数项', value: group.spec.parameters.length},
             ]} />
-            <div className="faint" style={{marginTop: 10, fontSize: 11, lineHeight: 1.7}}>
-              {text(group.spec.description) ?? '说明未提供'}
-            </div>
           </> : <Empty>目录中已没有这个策略，无法显示定义</Empty>}
         </Card>
 

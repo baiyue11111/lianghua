@@ -2,7 +2,7 @@ import {useEffect, useMemo, useState} from 'react';
 import Chart from '../shared/chart';
 import type {BenchmarkSeries} from '@display/research/port';
 import {useOperation} from '../interaction/model';
-import {day, percent} from '../shared/format';
+import {amount, day, missing, percent} from '../shared/format';
 import {go} from '../app/router';
 import {Card, Empty, Lamp, Notice, PageHead, Segmented, Tag} from './ui';
 
@@ -39,7 +39,7 @@ interface PaperTrade {
   reason?: string;
 }
 interface PaperOrder {symbol: string; side: string; shares: number; reason?: string}
-type WorkingOrder = PaperOrder & {limit: number; reserved_cash: string};
+type WorkingOrder = PaperOrder & {limit: number; reserved_cash?: string};
 const orderState: Record<string, string> = {working: "已受理", partially_filled: "部分成交", insufficient_book_depth: "等待更多挂量", limit_not_marketable: "等待限价", no_fresh_opposite_quote: "等待对手报价", day_expired: "收盘到期"};
 interface PaperTarget {
   source_id?: string;
@@ -57,7 +57,7 @@ interface PaperPlan {
   events?: {at: string; symbol: string; reason: string; shares: number}[];
   waiting_since?: string;
   incidents?: {at: string; error: string}[];
-  submission?: {at: string; reserved_cash: string; orders: WorkingOrder[]; cancelled: PaperOrder[]; observations?: Record<string, {received_at: string; quote: {data_at: string}}>};
+  submission?: {at: string; reserved_cash?: string; orders: WorkingOrder[]; cancelled: PaperOrder[]; observations?: Record<string, {received_at: string; quote: {data_at: string}}>};
 }
 interface PaperSession {
   pending?: WorkingOrder[];
@@ -139,7 +139,7 @@ const BENCHMARKS: {id: string; name: string; color: string}[] = [
   {id: 'chinext', name: '创业板', color: '#16875d'},
 ];
 
-const MUTED = '#a1a1a6';
+const MUTED = '#64646b';
 const LOG_PREVIEW_ITEMS = 6;
 const LOG_PAGE_DAYS = 30;
 const LEDGER_PAGE_ROWS = 60;
@@ -152,6 +152,11 @@ function normalized(points: {at: string; equity: number}[]) {
 function money(value: number | null | undefined, digits = 0): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   return '¥' + value.toLocaleString('zh-CN', {maximumFractionDigits: digits});
+}
+
+function reserved(value?: string): string {
+  const formatted = amount(value);
+  return formatted === missing ? missing : '¥' + formatted;
 }
 
 function signedMoney(value: number | null | undefined): string {
@@ -237,7 +242,7 @@ function PlanTimelineBlock({
       {plan.events?.map((e,i) => <div key={i}>{formatStamp(e.at)} · <SymbolLink symbol={e.symbol} /> · {orderState[e.reason] ?? e.reason} · 余 {e.shares} 股</div>)}
       {plan.incidents?.map((incident, i) => <div key={i}><time>{formatStamp(incident.at)}</time> · 执行异常 · {incident.error}</div>)}
       {plan.submission && <div>
-        <time>{formatStamp(plan.submission.at)}</time> · 提交 {plan.submission.orders.length} 笔 · 当时冻结 ¥{Number(plan.submission.reserved_cash).toLocaleString('zh-CN')}
+        <time>{formatStamp(plan.submission.at)}</time> · 提交 {plan.submission.orders.length} 笔 · 当时冻结 {reserved(plan.submission.reserved_cash)}
         {plan.submission.orders.map((o, i) => <div key={i}><SymbolLink symbol={o.symbol} /> · {o.side === 'buy' ? '限价买入' : '限价卖出'} {o.shares} 股 · ¥{o.limit}</div>)}
         {plan.submission.cancelled.map((o, i) => <div key={i}><SymbolLink symbol={o.symbol} /> · 未受理 · {o.reason}</div>)}
       </div>}
@@ -278,18 +283,24 @@ function ExecutionReport({plan, cancelled, trades, complete, comparison, pending
     ...(comparison?.quantity !== undefined && comparison.price !== undefined && comparison.fees !== undefined
       ? [['差额来源', `成交数量 ¥${comparison.quantity.toFixed(2)} · 成交价格 ¥${comparison.price.toFixed(2)} · 费用 ¥${comparison.fees.toFixed(2)}`]] : []),
     ['盘口撮合', `${trades.length} 笔成交 · ${pending.length} 笔挂单 · ${count('day_expired')} 笔到期 · ${count('insufficient_book_depth')} 笔因挂量不足撤余单`],
-    ...pending.map(o => [o.symbol, `${o.side === 'buy' ? '买' : '卖'} · 限价 ¥${o.limit} · 余 ${o.shares} 股 · ${o.side === 'buy' ? '冻结 ¥' + Number(o.reserved_cash).toFixed(2) : '冻结 ' + o.shares + ' 股'} · ${orderState[o.reason ?? ''] ?? o.reason ?? '已受理'}`]),
+    ...pending.map(o => [o.symbol, `${o.side === 'buy' ? '买' : '卖'} · 限价 ¥${o.limit} · 余 ${o.shares} 股 · ${o.side === 'buy' ? '冻结 ' + reserved(o.reserved_cash) : '冻结 ' + o.shares + ' 股'} · ${orderState[o.reason ?? ''] ?? o.reason ?? '已受理'}`]),
     ['延迟', `提交至新报价 ${delay(quotes.map(o => Date.parse(o.quote.data_at) - Date.parse(submission!.at)))} · 报价至程序收到 ${delay(quotes.map(o => Date.parse(o.received_at) - Date.parse(o.quote.data_at)))} · 券商回报未测`],
     ['停牌／涨跌停', `停牌或零量 ${count('suspended_or_zero_volume')} 笔 · 超出委托限价 ${count('limit_not_marketable')} 笔 · 交易所停牌及封板状态未核实`],
-    ['资金占用', submission ? `提交时冻结 ¥${Number(submission.reserved_cash).toLocaleString('zh-CN', {maximumFractionDigits: 2})} · 余额不足 ${count('insufficient_cash')} 笔` : '尚无冻结记录'],
+    ['资金占用', submission ? `提交时冻结 ${reserved(submission.reserved_cash)} · 余额不足 ${count('insufficient_cash')} 笔` : '尚无冻结记录'],
     ['盘中异常', `采样超时 ${count('quote_timeout')} 笔 · 缺有效对手报价 ${count('no_fresh_opposite_quote')} 笔 · 错过执行 ${count('execution_window_missed')} 笔 · 异常日志 ${plan.incidents?.length ?? 0} 条`],
   ];
   return <table className="tbl paper-tbl"><thead><tr><th>执行诊断</th><th>{plan.next_session} · {complete ? '已执行完毕' : '执行中'}</th></tr></thead>
     <tbody>{results.map(([label, value], i) => <tr key={i}><th scope="row">{label}</th><td style={{whiteSpace:'normal'}}>{value}</td></tr>)}</tbody></table>;
 }
 
+function useBenchmark(id: string, start?: string, end?: string) {
+  return useOperation<BenchmarkSeries>(`apple:paper:${id}`, 'research.benchmark',
+    {id, start, end}, !!start && !!end && start !== end, true, {fresh: 300_000}).value;
+}
+
 export default function Paper() {
   const report = useOperation<PaperReport>('apple:paper', 'paper.report', {}, true, true, {fresh: 30_000});
+  const {invoke: refresh} = report;
   const [tabOverride, setTabOverride] = useState<BlotterTab | null>(null);
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
   const [query, setQuery] = useState('');
@@ -301,15 +312,15 @@ export default function Paper() {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
-      try { if (!document.hidden) await report.invoke(); }
+      try { if (!document.hidden) await refresh(); }
       finally { if (active) timer = setTimeout(poll, 30_000); }
     };
     timer = setTimeout(poll, 30_000);
     return () => { active = false; clearTimeout(timer); };
-  }, [report.invoke]);
+  }, [refresh]);
 
   const value = report.value;
-  const rows = value?.rows ?? [];
+  const rows = useMemo(() => value?.rows ?? [], [value]);
   const hasRows = rows.length > 0;
   const session = value?.session ?? null;
   const live = value?.live ?? null;
@@ -326,18 +337,12 @@ export default function Paper() {
   const start = hasRows ? rows[0].at : undefined;
   const end = hasRows ? rows[rows.length - 1].at : undefined;
 
-  const series = [
-    useOperation<BenchmarkSeries>('apple:paper:nasdaq', 'research.benchmark',
-      {id: 'nasdaq_composite', start, end}, rows.length > 1, true, {fresh: 300_000}),
-    useOperation<BenchmarkSeries>('apple:paper:hs300', 'research.benchmark',
-      {id: 'hs300', start, end}, rows.length > 1, true, {fresh: 300_000}),
-    useOperation<BenchmarkSeries>('apple:paper:sse', 'research.benchmark',
-      {id: 'sse_composite', start, end}, rows.length > 1, true, {fresh: 300_000}),
-    useOperation<BenchmarkSeries>('apple:paper:chinext', 'research.benchmark',
-      {id: 'chinext', start, end}, rows.length > 1, true, {fresh: 300_000}),
-  ];
-
-  const option = useMemo<any>(() => {
+  const nasdaq = useBenchmark(BENCHMARKS[0].id, start, end);
+  const hs300 = useBenchmark(BENCHMARKS[1].id, start, end);
+  const sse = useBenchmark(BENCHMARKS[2].id, start, end);
+  const chinext = useBenchmark(BENCHMARKS[3].id, start, end);
+  const option = useMemo(() => {
+    const series = [nasdaq, hs300, sse, chinext];
     if (!chartPoints.length) return null;
     const dates = chartPoints.map(row => day(row.at));
     const lines: Record<string, unknown>[] = [{
@@ -354,7 +359,7 @@ export default function Paper() {
     }];
     const byDate = new Map(dates.map((date, index) => [date, index]));
     for (const [index, item] of BENCHMARKS.entries()) {
-      const points = series[index].value?.points ?? [];
+      const points = series[index]?.points ?? [];
       if (!points.length) continue;
       const base = points[0].close;
       const values: (number | null)[] = new Array(dates.length).fill(null);
@@ -369,8 +374,8 @@ export default function Paper() {
     }
     return {
       backgroundColor: 'transparent', animation: false,
-      grid: {left: 48, right: 14, top: 32, bottom: 26},
-      legend: {top: 0, left: 0, itemWidth: 10, itemHeight: 2, textStyle: {color: '#6e6e73', fontSize: 11}},
+      grid: {left: 56, right: 14, top: 36, bottom: 26},
+      legend: {type: 'scroll', top: 0, left: 0, right: 0, itemWidth: 10, itemHeight: 2, textStyle: {color: '#6e6e73', fontSize: 11}},
       tooltip: {
         trigger: 'axis' as const, backgroundColor: 'rgba(255,255,255,0.94)', borderColor: '#e8e8ed',
         textStyle: {color: '#1d1d1f', fontSize: 12},
@@ -381,12 +386,12 @@ export default function Paper() {
         axisTick: {show: false}, axisLabel: {color: MUTED, fontSize: 10}},
       yAxis: {scale: true, axisLine: {show: false}, axisTick: {show: false},
         splitLine: {lineStyle: {color: '#f0f0f4', type: 'dashed'}}, axisLabel: {color: MUTED, fontSize: 10,
-          formatter: (raw: number) => `${((raw - 1) * 100).toFixed(0)}%`}},
+          formatter: (raw: number) => percent(raw - 1)}},
       series: lines,
     };
-  }, [chartPoints, series]);
+  }, [chartPoints, nasdaq, hs300, sse, chinext]);
 
-  const activePositions = live?.positions ?? session?.positions ?? value?.today?.positions ?? {};
+  const activePositions = live?.positions ?? session?.positions ?? value?.today?.positions;
   const cash = live?.cash ?? session?.cash ?? value?.today?.cash ?? null;
   const equity = live?.equity ?? value?.today?.equity ?? null;
   const change = live ? live.change : (value?.change ?? null);
@@ -398,7 +403,7 @@ export default function Paper() {
   const liveMarks = live?.marks ?? null;
 
   const held = useMemo(() => {
-    const entries = Object.entries(activePositions).filter(([, shares]) => shares > 0);
+    const entries = Object.entries(activePositions ?? {}).filter(([, shares]) => shares > 0);
     if (liveMarks) {
       return entries.sort((a, b) => (liveMarks[b[0]]?.pnl ?? 0) - (liveMarks[a[0]]?.pnl ?? 0) || a[0].localeCompare(b[0]));
     }
@@ -475,34 +480,27 @@ export default function Paper() {
 
   return <div className="paper-shell" data-od-id="paper-page">
     <PageHead
-      eyebrow="实盘"
       title="模拟实盘"
       subtitle={strategyLabel || metaParts.length ? <>
         {value?.strategy ? (
-          <span
-            role="button"
-            tabIndex={0}
-            onClick={() => go({name: 'strategy', key: value.strategy!})}
-            onKeyDown={e => (e.key === 'Enter' || e.key === ' ') && go({name: 'strategy', key: value.strategy!})}
-            style={{cursor: 'pointer', color: 'var(--accent, #0071e3)', fontWeight: 500}}
-          >
+          <button type="button" className="link" onClick={() => go({name: 'strategy', key: value.strategy!})}>
             {strategyLabel} ›
-          </span>
+          </button>
         ) : strategyLabel}
         {strategyLabel && metaParts.length > 0 && ' · '}
         {metaParts.join(' · ')}
-      </> : '冻结策略每日实盘跟踪'}
+      </> : null}
       actions={<>
         {live && <span className="paper-job-pill"><Lamp level="ok" active={live.phase === 'trading'}/>{phaseLabel}{quoteClock ? ` · ${quoteClock}` : ''}</span>}
         {jobStatus === 'running' && <span className="paper-job-pill"><Lamp level="ok" active/>正在更新账户与决策</span>}
         {jobStatus === 'failed' && <Tag tone="red">决策更新失败</Tag>}
         {asOf && !live && <span className="faint num" style={{fontSize: 12}}>最新结算 {asOf}</span>}
-        <button type="button" className="btn sm" disabled={report.status === 'pending'} onClick={() => void report.invoke()}>刷新</button>
+        <button type="button" className="btn sm" disabled={report.status === 'pending'} onClick={() => void refresh()}>刷新</button>
       </>}
     />
 
     {value?.job?.status === 'failed' && <Notice tone="error">决策更新失败 · {value.job.error}</Notice>}
-    {report.error && <Card title="账本读取失败" extra={<button type="button" className="btn sm" onClick={() => void report.invoke()}>重试</button>}>
+    {report.error && <Card title="账本读取失败" extra={<button type="button" className="btn sm" onClick={() => void refresh()}>重试</button>}>
       <Empty>{report.error}</Empty>
     </Card>}
     {!value && !report.error && <Card title="模拟账户"><Empty busy>正在读取账本</Empty></Card>}
@@ -576,7 +574,7 @@ export default function Paper() {
           >
             <div className="paper-chart-body">
               {chartPoints.length > 1 && option
-                ? <Chart option={option} style={{height: '100%', width: '100%'}} notMerge/>
+                ? <Chart option={option} height="100%"/>
                 : <Empty>第二个交易日起才有曲线。</Empty>}
             </div>
           </Card>

@@ -4,17 +4,16 @@
   --surface: #ffffff;
   --surface-2: #fafafa;
   --fg: #1d1d1f;
-  --muted: #6e6e73;
-  --faint: #a1a1a6;
+  --muted: #5c5c62;
+  --faint: #68686e;
   --border: #e8e8ed;
-  --accent: #0071e3;
+  --accent: #0064cc;
   --accent-soft: #eaf2fe;
-  --up: #d93025;
-  --down: #16875d;
+  --up: #c1281d;
+  --down: #11724e;
   --warn: #b25000;
   --radius: 18px;
-  --radius-sm: 10px;
-  --shadow: 0 1px 2px rgba(0, 0, 0, .03), 0 8px 24px rgba(0, 0, 0, .035);
+  --shadow: 0 1px 2px rgba(0, 0, 0, .03), 0 3px 14px rgba(0, 0, 0, .032);
   --glass: rgba(255, 255, 255, .74);
   color: var(--fg);
   background: var(--bg);
@@ -50,44 +49,58 @@
 .apple .brand-mark { width: 22px; height: 22px; border-radius: 7px; background: linear-gradient(145deg, #1d1d1f, #48484e); position: relative; flex: none; }
 .apple .brand-mark::after { content: ""; position: absolute; inset: 6px; border-radius: 2px; border: 1.5px solid rgba(255,255,255,.9); border-bottom: 0; border-right: 0; transform: rotate(0deg); }
 .apple .topmeta { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); white-space: nowrap; }
-.apple .topmeta .sep { color: var(--faint); }
 .apple .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--down); display: inline-block; flex: none; }
 .apple .dot.off { background: var(--faint); }
-.apple .dot.busy { background: #f0a000; }
 
-.apple .layout { display: grid; grid-template-columns: 208px minmax(0, 1fr); align-items: start; }
+.apple .layout { display: grid; grid-template-columns: 180px minmax(0, 1fr); align-items: start; }
 .apple .sidebar {
   position: sticky; top: 56px; height: calc(100vh - 56px);
-  padding: 24px 12px; display: flex; flex-direction: column; gap: 18px;
-  background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  padding: 24px 12px; display: flex; flex-direction: column; gap: 4px;
+  background: var(--surface-2);
   border-right: 1px solid rgba(0,0,0,.055); overflow-y: auto;
 }
-.apple .side-group { display: flex; flex-direction: column; gap: 2px; }
-.apple .side-label { padding: 0 12px; margin: 0 0 6px; font-size: 11px; font-weight: 600; color: var(--faint); letter-spacing: .08em; text-transform: uppercase; }
-.apple .side-item { position: relative; display: flex; align-items: center; gap: 11px; width: 100%; padding: 9px 12px; border: 0; border-radius: 10px; background: transparent; color: var(--muted); font-size: 13px; text-align: left; }
+.apple .side-item { display: flex; align-items: center; gap: 11px; padding: 10px 12px; text-decoration: none; border-radius: 10px; background: transparent; color: var(--fg); font-size: 14px; }
 .apple .side-item:hover { background: rgba(0,0,0,.04); color: var(--fg); }
 .apple .side-item[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .apple .side-item .ico { width: 18px; height: 18px; flex: none; display: grid; place-items: center; }
 .apple .side-item .ico svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
-.apple .content { min-width: 0; padding: 30px 34px 64px; max-width: 1680px; }
-.apple .pagehead { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; flex-wrap: wrap; margin-bottom: 26px; }
-.apple .eyebrow { font-size: 11px; font-weight: 650; letter-spacing: .09em; text-transform: uppercase; color: var(--accent); margin-bottom: 7px; }
-.apple .pagehead h1 { font-size: 30px; line-height: 1.15; letter-spacing: -.035em; }
+.apple .content { min-width: 0; padding: 24px 28px 48px; max-width: 1680px; }
+.apple .pagehead { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 20px; overflow-wrap: anywhere; }
+.apple .pagehead h1 { font-size: 28px; line-height: 1.2; letter-spacing: -.035em; }
 .apple .pagehead .sub { margin-top: 7px; color: var(--muted); font-size: 13px; }
 .apple .head-actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 
-.apple .input.radar-search { width: auto; }
-.apple .radar-date { white-space: nowrap; }
 .apple [data-od-id='radar-page'] .notice { margin: 0 0 16px; }
 
 /* ---- primitives ---- */
-.apple .grid { display: grid; gap: 18px; }
+.apple .grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
+.apple .split { grid-template-columns: minmax(0, 2fr) minmax(290px, 1fr); }
+.apple .split, .apple .columns { align-items: start; }
+.apple .factor-dialog { width: min(840px, 96%); max-height: 90dvh; padding: 0; border: none; border-radius: 20px; background: var(--bg); color: inherit; overscroll-behavior: contain; }
+.apple .factor-dialog::backdrop { background: rgba(15,23,42,.36); }
+.apple .factor-dialog > .grid { padding: clamp(10px, 2vw, 22px); overflow-wrap: anywhere; }
+.apple .factor-list { max-height: 330px; overflow-y: auto; }
+.apple .factor-list .choice + .choice { margin-top: 4px; }
+.apple .choice { display: flex; gap: 8px; align-items: center; padding: 10px; border-radius: 10px; cursor: pointer; }
+.apple .choice input { accent-color: var(--accent); width: 16px; height: 16px; flex: none; margin: 0; }
+.apple .choice:has(:checked) { background: var(--accent-soft); font-weight: 550; }
+.apple .choice .muted { margin-left: auto; font-size: 12px; }
+.apple .strategy-list .cardhead .inline { flex: 1 1 280px; justify-content: end; }
+.apple .strategy-list input { flex: 1; max-width: 280px; }
+.apple .strategy-list select.input { width: 8em; }
+.apple details.field { align-self: center; }
+.apple details.field summary { color: var(--accent); cursor: pointer; }
+html:has(dialog:modal) { overflow: hidden; }
+.apple .gates { margin: 0; padding: 0; list-style: none; }
+.apple .gates li { border-top: 1px solid var(--border); padding: 10px 0; overflow-wrap: anywhere; }
+.apple .gates summary { cursor: pointer; }
+.apple .gate-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.apple .gates summary .gate-line { display: inline-flex; max-width: calc(100% - 20px); vertical-align: middle; }
+.apple .gates .muted { font-size: 13px; }
+.apple .gates p { margin-top: 6px; }
 .apple .g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.apple .g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .apple .g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.apple .span2 { grid-column: span 2; }
 .apple .card { background: var(--surface); border-radius: var(--radius); box-shadow: var(--shadow); padding: 20px 22px; min-width: 0; }
 .apple .card.flush { padding: 0; overflow: hidden; }
 .apple .cardhead { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
@@ -100,9 +113,6 @@
 .apple .btn:hover:not(:disabled) { background: var(--surface-2); border-color: #d2d2d7; }
 .apple .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .apple .btn.primary:hover:not(:disabled) { background: #0077ed; border-color: #0077ed; }
-.apple .btn.dark { background: var(--fg); border-color: var(--fg); color: #fff; }
-.apple .btn.ghost { border-color: transparent; background: transparent; color: var(--accent); }
-.apple .btn.ghost:hover:not(:disabled) { background: var(--accent-soft); }
 .apple .btn.sm { padding: 5px 10px; min-height: 28px; font-size: 12px; border-radius: 8px; }
 .apple .link { border: 0; background: transparent; padding: 0; color: var(--accent); font-size: 12px; font-weight: 550; }
 .apple .link:hover { text-decoration: underline; }
@@ -119,13 +129,9 @@
 .apple .adv > summary:hover { color: var(--fg); }
 .apple .adv .adv-body { padding: 2px 20px 20px; }
 
-.apple .segmented { display: inline-flex; padding: 3px; background: #eeeef1; border-radius: 9px; gap: 2px; }
-.apple .segmented button { border: 0; background: transparent; border-radius: 7px; padding: 5px 11px; font-size: 12px; color: var(--muted); min-height: 28px; }
+.apple .segmented { display: inline-flex; flex-wrap: wrap; max-width: 100%; padding: 3px; background: #eeeef1; border-radius: 9px; gap: 2px; }
+.apple .segmented button { border: 0; background: transparent; border-radius: 7px; padding: 6px 10px; font-size: 12px; color: var(--muted); min-height: 28px; }
 .apple .segmented button[aria-pressed="true"] { background: var(--surface); color: var(--fg); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.09); }
-.apple .tabs { display: flex; gap: 22px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
-.apple .tabs button { border: 0; background: transparent; padding: 0 0 11px; color: var(--muted); font-size: 13px; position: relative; }
-.apple .tabs button[aria-selected="true"] { color: var(--fg); font-weight: 600; }
-.apple .tabs button[aria-selected="true"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--accent); border-radius: 2px; }
 
 .apple .tag { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #f0f0f3; color: var(--muted); white-space: nowrap; }
 .apple .tag.blue { background: var(--accent-soft); color: var(--accent); }
@@ -137,7 +143,6 @@
 .apple .metric .label { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
 .apple .metric .value { font-size: 29px; line-height: 1.1; font-weight: 650; letter-spacing: -.035em; }
 .apple .metric .value.sm { font-size: 22px; }
-.apple .metric .foot { margin-top: 7px; font-size: 11px; color: var(--faint); }
 
 .apple .kv { display: grid; gap: 0; }
 .apple .kv > div { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
@@ -146,14 +151,16 @@
 .apple .kv dd, .apple .kv .v { margin: 0; text-align: right; min-width: 0; overflow-wrap: anywhere; font-weight: 550; }
 
 .apple table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
-.apple table.tbl th { text-align: left; font-size: 11px; font-weight: 600; color: var(--muted); padding: 11px 16px; border-bottom: 1px solid var(--border); white-space: nowrap; background: var(--surface-2); }
+.apple table.tbl th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 11px 16px; border-bottom: 1px solid var(--border); white-space: nowrap; background: var(--surface-2); }
 .apple table.tbl td { padding: 12px 16px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 .apple table.tbl tr:last-child td { border-bottom: 0; }
 .apple table.tbl tbody tr:hover { background: #fafafc; }
 .apple table.tbl td.right, .apple table.tbl th.right { text-align: right; }
 .apple .tablewrap { overflow-x: auto; }
-.apple .rowbtn { border: 0; background: transparent; padding: 0; color: var(--fg); font-weight: 600; text-align: left; }
-.apple .rowbtn:hover { color: var(--accent); }
+.apple .rowbtn { border: 0; background: transparent; padding: 0; color: var(--accent); text-decoration: none; font-weight: 600; text-align: left; }
+.apple .rowbtn:hover { text-decoration: underline; }
+.apple .tbl .rowbtn { min-inline-size: 6em; min-height: 24px; }
+.apple .strategy-list .rowbtn { min-inline-size: 9em; }
 /* A sortable header states its own order: the arrow is the offer, the lit arrow
    is the fact. Without it a table looks sorted by nothing in particular. */
 .apple .th-sort { border: 0; background: transparent; padding: 0; font: inherit; color: inherit;
@@ -167,12 +174,12 @@
   padding: 12px 20px; border-top: 1px solid var(--border); flex-wrap: wrap; }
 .apple .pager .faint { font-size: 11px; }
 
-.apple .input, .apple select.input { width: 100%; border: 1px solid var(--border); background: var(--surface); border-radius: 9px; padding: 8px 11px; min-height: 36px; font-size: 13px; }
+.apple .input, .apple select.input { min-width: 0; max-width: 100%; width: 100%; border: 1px solid var(--border); background: var(--surface); border-radius: 9px; padding: 8px 11px; min-height: 36px; font-size: 13px; }
 .apple .input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0,113,227,.12); }
 .apple .field { display: grid; gap: 7px; min-width: 0; }
 .apple .field > label, .apple .field .lbl { font-size: 12px; color: var(--muted); font-weight: 550; }
 .apple .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-.apple .inline { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.apple .inline { min-width: 0; display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 .apple .check { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--fg); cursor: pointer; }
 .apple .check input { width: 16px; height: 16px; accent-color: var(--accent); }
 
@@ -180,11 +187,6 @@
 .apple .notice { padding: 11px 14px; border-radius: 10px; background: #fff3e2; color: var(--warn); font-size: 12px; margin-top: 12px; overflow-wrap: anywhere; }
 .apple .notice.error { background: #fdeceb; color: var(--up); }
 .apple .notice.ok { background: #e7f5ee; color: var(--down); }
-.apple .progress { height: 6px; border-radius: 999px; background: #ececf0; overflow: hidden; }
-.apple .progress > span { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width .3s ease; }
-.apple .chart { width: 100%; height: 260px; }
-.apple .chart.tall { height: 340px; }
-.apple .chart.short { height: 150px; }
 
 /* Sparkline / trend: crosshair, highlighted point and value bubble are one
    reading unit. All colours follow the theme so light and dark both work. */
@@ -212,35 +214,32 @@
 /* ---- page-specific ---- */
 /* Three fixed slots (Hick's law): one readable row of indices above the fold.
    Each index shows its own stored span; there is no range picker to state. */
-.apple .strip-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 11px; }
-.apple .strip-title { font-size: 12px; font-weight: 650; color: var(--muted); letter-spacing: .02em; }
 .apple .index-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 18px; }
-.apple .index-card { background: var(--surface); border-radius: 18px; box-shadow: var(--shadow);
-  border: 1px solid transparent; padding: 13px 16px 14px; display: flex; flex-direction: column; gap: 2px;
+.apple .index-card { min-width: 0; background: var(--surface); border-radius: 18px; box-shadow: var(--shadow);
+  border: 1px solid transparent; padding: 10px 16px 12px; display: flex; flex-direction: column; gap: 2px;
   transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease; }
 .apple .index-card:hover { border-color: #d2d2d7; box-shadow: 0 2px 4px rgba(0,0,0,.04), 0 12px 28px rgba(0,0,0,.05); }
 .apple .index-card[data-active="true"] { border-color: var(--accent); background: linear-gradient(180deg, #fff, #f5f9ff); }
 .apple .index-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .apple .index-select { appearance: none; -webkit-appearance: none; border: 0; background: transparent;
   font: inherit; font-size: 13px; font-weight: 600; color: var(--fg); letter-spacing: -.01em;
-  padding: 2px 18px 2px 0; max-width: 100%; cursor: pointer;
+  padding: 2px 18px 2px 0; min-width: 0; min-height: 30px; max-width: 100%; cursor: pointer;
   background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23a1a1a6' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat: no-repeat; background-position: right 2px center; text-overflow: ellipsis; }
 .apple .index-select:hover { color: var(--accent); }
 .apple .index-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
 .apple .index-tag { font-size: 11px; color: var(--faint); white-space: nowrap; flex: none; }
 .apple .index-body { border: 0; background: transparent; padding: 0; text-align: left; cursor: pointer;
-  display: flex; flex-direction: column; gap: 1px; font: inherit; color: inherit; }
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: 12px; font: inherit; color: inherit; }
 .apple .index-body:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 8px; }
-.apple .index-code { font-size: 11px; color: var(--faint); margin-top: 6px; }
-.apple .index-val { font-size: 26px; font-weight: 650; letter-spacing: -.035em; margin-top: 4px; font-variant-numeric: tabular-nums; }
-.apple .index-delta { font-size: 12px; font-weight: 600; margin-top: 1px; font-variant-numeric: tabular-nums; }
+.apple .index-code { grid-column: 1 / -1; font-size: 12px; color: var(--muted); margin-top: 4px; }
+.apple .index-val { font-size: 24px; font-weight: 650; letter-spacing: -.035em; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.apple .index-delta { grid-column: 1; font-size: 13px; font-weight: 600; margin-top: 1px; font-variant-numeric: tabular-nums; }
 .apple .index-delta.up { color: var(--up); }
 .apple .index-delta.down { color: var(--down); }
-.apple .index-spark { display: block; height: 38px; margin-top: 8px; }
-.apple .index-spark svg { width: 100%; height: 100%; display: block; }
+.apple .index-spark { grid-area: 1 / 2 / 3 / 3; height: 42px; min-width: 0; }
 /* A slot reserves the value's height while its series loads, so nothing shifts. */
-.apple .index-skel { display: block; height: 30px; margin-top: 6px; width: 62%; border-radius: 7px;
+.apple .index-skel { display: block; height: 35px; margin-top: 6px; width: 100px; border-radius: 7px;
   background: linear-gradient(90deg, #f0f0f3 25%, #e6e6ea 50%, #f0f0f3 75%);
   background-size: 200% 100%; animation: apple-shimmer 1.4s ease-in-out infinite; }
 @keyframes apple-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
@@ -249,9 +248,6 @@
    second panel repeating the same name, price and date range. */
 .apple .market-layout { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 18px; align-items: start; }
 .apple .rail { padding: 14px; display: flex; flex-direction: column; gap: 0; }
-/* The shared search wrapper is a flex item sized for a horizontal toolbar;
-   inside a vertical rail it must not claim 220px of height. */
-.apple .rail .search-wrap { flex: none; }
 .apple .rail-group { display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
   margin: 16px 9px 4px; font-size: 11px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; color: var(--faint); }
 .apple .rail-empty { padding: 4px 9px 6px; font-size: 12px; color: var(--faint); line-height: 1.7; }
@@ -264,7 +260,7 @@
 .apple .rail-item .cd { font-size: 11px; color: var(--faint); margin-top: 1px; }
 .apple .rail-item .px { font-size: 12px; font-weight: 600; }
 .apple .detail { padding: 22px 24px; }
-.apple .detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+.apple .detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .apple .detail-name { font-size: 19px; font-weight: 650; letter-spacing: -.022em; }
 .apple .detail-meta { margin-top: 5px; font-size: 12px; color: var(--muted); }
 .apple .detail-quote { text-align: right; flex: none; }
@@ -274,42 +270,56 @@
 .apple .detail-delta.down { color: var(--down); }
 .apple .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
 .apple .toolbar .grow { flex: 1 1 0; min-width: 0; }
-.apple .search-wrap { position: relative; flex: 1 1 220px; min-width: 0; }
+.apple .search-wrap { position: relative; }
+.apple .search-wrap:not(:focus-within) .hits { display: none; }
+.apple .hits [role="status"] { padding: 12px; color: var(--muted); }
 .apple .hits { position: absolute; z-index: 20; left: 0; right: 0; top: calc(100% + 6px); background: var(--surface); border-radius: 12px; box-shadow: 0 12px 34px rgba(0,0,0,.14); border: 1px solid var(--border); overflow: hidden; max-height: 280px; overflow-y: auto; }
 .apple .hits button { display: flex; justify-content: space-between; gap: 12px; width: 100%; border: 0; border-bottom: 1px solid var(--border); background: transparent; padding: 10px 14px; text-align: left; font-size: 13px; }
 .apple .hits button:hover { background: var(--accent-soft); }
-.apple .ops-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 14px; }
-.apple .op-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 12px; min-width: 0; }
-.apple .op-row:last-child { border-bottom: 0; }
-.apple .op-row .op { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--fg); overflow-wrap: anywhere; }
-.apple .op-row .lb { color: var(--muted); }
-.apple .op-group { margin-bottom: 20px; }
-.apple .op-group h3 { font-size: 13px; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }
+.apple fieldset.adv-body { margin: 0; border: 0; min-width: 0; }
+.apple .ops-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 14px; align-items: start; }
 
-@media (max-width: 1280px) {
-  .apple .market-layout { grid-template-columns: 224px minmax(0, 1fr); }
+@media (max-width: 1180px) {
+  .apple .market-layout { grid-template-columns: 218px minmax(0, 1fr); }
+  .apple .split { grid-template-columns: minmax(0, 1fr); }
   .apple .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 1020px) {
-  .apple .layout { grid-template-columns: 1fr; }
-  .apple .sidebar { position: static; height: auto; flex-direction: row; align-items: center; gap: 16px; padding: 10px 16px; border-right: 0; border-bottom: 1px solid rgba(0,0,0,.06); overflow-x: auto; }
-  .apple .side-group { flex-direction: row; align-items: center; gap: 4px; }
-  .apple .side-label { display: none; }
-  .apple .side-item { width: auto; flex: none; }
-  .apple .content { padding: 24px 20px 48px; }
-  .apple .index-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .apple .g3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .apple .layout { grid-template-columns: minmax(0, 1fr); }
+  .apple .sidebar { position: static; height: auto; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); padding: 6px 12px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .apple .side-item { justify-content: center; }
+  .apple .content { padding: 22px 18px 40px; }
   .apple .ops-grid { grid-template-columns: 1fr; }
+  .apple .index-strip { gap: 10px; }
 }
-@media (max-width: 720px) {
-  .apple .topbar { padding: 0 16px; gap: 12px; }
-  .apple .topmeta { display: none; }
-  .apple .content { padding: 20px 14px 40px; }
-  .apple .pagehead h1 { font-size: 25px; }
-  .apple .market-layout { grid-template-columns: 1fr; }
-  .apple .g2, .apple .g3, .apple .g4, .apple .index-strip, .apple .form-grid { grid-template-columns: 1fr; }
-  .apple .span2 { grid-column: auto; }
-  .apple .card { padding: 17px; }
+@media (max-width: 760px) {
+  .apple .topbar { height: 46px; padding: 0 16px; }
+  .apple .sidebar { padding: 5px; gap: 0; }
+  .apple .side-item { flex-direction: column; padding: 5px 0; gap: 2px; font-size: 12px; }
+  .apple .content { padding: 16px 14px 40px; }
+  .apple .pagehead { margin-bottom: 14px; }
+  .apple .pagehead h1 { font-size: 24px; }
+  .apple .market-layout, .apple .g2, .apple .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .apple .card { padding: 14px; }
+  .apple .index-strip { display: flex; overflow-x: auto; scroll-snap-type: x proximity; margin: 0 -14px 4px; padding: 2px 14px 10px; scroll-padding: 14px; }
+  .apple .index-card { flex: 0 0 min(76%, 250px); scroll-snap-align: start; padding: 6px 12px 10px; }
+  .apple .index-val { font-size: 21px; margin: 0; }
+  .apple .market-layout, .apple .g4 { gap: 10px; }
+  .apple .market-list { display: flex; overflow-x: auto; align-items: center; margin-top: 8px; gap: 4px; }
+  .apple .market-list > * { flex: none; width: auto; white-space: nowrap; }
+  .apple .rail-group { flex-direction: column; margin: 0 4px; }
+  .apple .rail-item { gap: 10px; padding: 4px 10px; }
+  .apple .detail-price { font-size: 25px; }
+  .apple .metric .value { font-size: 20px; white-space: normal; overflow-wrap: anywhere; }
+  .apple .card.flush .cardhead { padding: 14px 14px 0; }
+  .apple .segmented button { padding-inline: 8px; }
+  .apple .input, .apple select.input { font-size: 16px; }
+  .apple .btn { padding-inline: 10px; }
+  .apple .strategy-list select.input { width: 6.75em; }
+  .apple .strategy-list input { max-width: none; }
+  .apple .factor-dialog .card { padding: 12px; }
+  .apple .paper-blotter-card .segmented { display: grid; grid-template-columns: repeat(2, 1fr); width: 100%; }
+  .apple .paper-blotter-card .cardhead > .inline { flex: 1 1 100%; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .apple .btn, .apple .side-item, .apple .index-card { transition: background .16s, border-color .16s, color .16s; }
@@ -324,13 +334,13 @@
 .content.console-page>.pagehead{flex:0 0 auto;margin-bottom:16px}
 .content.console-page>.console-layout{flex:1 1 auto}
 .content.console-page>.console-adv{flex:0 0 auto;margin-top:12px}
+@media(min-width:1101px){.console-adv .adv-body{max-height:50dvh;overflow:auto}}
 .console-layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:14px;align-items:stretch;min-height:0}
 /* A definite-height grid stretches auto rows, which squeezed the tall card
    into 321px while its content needed 362 — the overflow landed on the row
    below. max-content makes each row take the height its own cards need; the
    container scrolls instead of letting cards overlap. */
 .console-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:max-content;gap:14px;min-height:0;overflow-y:auto;overscroll-behavior:contain}
-.console-cards>.card{min-height:210px}
 .log-rail-card{display:flex;flex-direction:column;height:100%;min-height:0}
 /* The grid row gives the card its height; min-height:0 lets the rail shrink
    inside it. overflow-y:auto then scrolls history on its own axis, and
@@ -358,14 +368,14 @@
 .stream-status{display:inline-flex;align-items:center;gap:7px}
 .stream-dot{width:7px;height:7px;border-radius:50%;background:#c7c7cc}
 .stream-dot.live{background:#34c759;animation:lamp-live 1.8s ease-in-out infinite}
-.module-summary{display:flex;align-items:center;gap:8px;font-size:13px;color:#1d1d1f;margin-bottom:10px}
+.module-summary{overflow-wrap:anywhere;display:flex;align-items:center;gap:8px;font-size:13px;color:#1d1d1f;margin-bottom:10px}
 /* Facts are short name/value pairs, not table rows. A wrapping two-column
    grid keeps them together and stops each label claiming a full line. */
 .module-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 16px;margin-bottom:10px}
-.module-fact{display:flex;align-items:baseline;gap:6px;font-size:11px;min-inline-size:0}
+.module-fact{display:flex;align-items:baseline;gap:6px;font-size:12px;min-inline-size:0}
 .module-fact.has-detail{cursor:help;text-decoration:underline dotted #c7c7cc;text-underline-offset:3px}
 .module-fact.has-detail:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:3px}
-.module-fact .lb{color:#86868b;white-space:nowrap;flex:none}
+.module-fact .lb{color:var(--muted);white-space:nowrap;flex:none}
 .module-fact .num{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-inline-size:0}
 /* Only a value that actually changed gets the one-shot tint. */
 .module-fact .num{animation:fact-change .3s ease-out}
@@ -389,7 +399,7 @@
    gauge bolted underneath. The text column may shrink; timestamps don't. */
 .module-events{border-top:1px solid #f0f0f2;padding-top:8px;display:grid;gap:5px}
 .event-row{display:grid;grid-template-columns:110px 8px minmax(0,1fr);gap:7px;align-items:center;font-size:11px;color:#6e6e73}
-.event-time{font-variant-numeric:tabular-nums;color:#86868b}
+.event-time{font-variant-numeric:tabular-nums;color:var(--muted)}
 .event-dot{width:6px;height:6px;border-radius:50%;background:#c7c7cc}
 .event-dot.ok{background:#34c759}.event-dot.warn{background:#ff9f0a}.event-dot.error{background:#ff3b30}
 .event-line{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-inline-size:0}
@@ -400,7 +410,7 @@
   .lamp.active,.lamp.queued,.stream-dot.live{animation:none}
   .task-track>span,.task-track.indeterminate>span{animation:none}
   .task-track.indeterminate>span{opacity:.35}
-  .module-fact .num{animation:none;background:var(--accent-soft)}
+  .module-fact .num{animation:none}
 }
 
 /* ---- Paper trading cockpit: viewport-locked work surface ----
@@ -432,9 +442,6 @@
 }
 .paper-shell > .pagehead h1 {
   font-size: 25px;
-}
-.paper-shell > .pagehead .eyebrow {
-  margin-bottom: 4px;
 }
 .paper-shell > .pagehead .sub {
   margin-top: 4px;
@@ -745,21 +752,29 @@
   .paper-grid { grid-template-columns: minmax(0, 1.2fr) minmax(320px, 0.95fr); }
   .paper-kpi-val { font-size: 21px; }
 }
-@media (max-width: 1100px) {
+@media (max-width: 1100px), (max-height: 720px) {
   .content.paper-page { height: auto; display: block; padding: 20px 18px 40px; overflow: visible; }
   .paper-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .paper-grid { grid-template-columns: 1fr; align-items: start; }
+  .paper-grid { grid-template-columns: minmax(0, 1fr); align-items: start; }
   .apple .card.paper-blotter-card .cardhead,
   .apple .card.paper-blotter-card .cardhead > .inline { flex-wrap: wrap; }
-  .paper-chart-body { height: 280px; }
-  .paper-blotter-card .paper-scroll { max-height: 320px; }
+  .apple .card.paper-chart-card, .apple .card.paper-blotter-card { flex: none; }
+  .paper-chart-body { flex: none; height: 260px; }
+  .paper-blotter-card .paper-scroll { flex: none; max-height: 320px; }
   .paper-log-card { height: auto; }
   .paper-log-body { max-height: 440px; }
 }
-@media (max-width: 720px) {
-  .paper-kpis { grid-template-columns: 1fr; }
+@media (max-width: 760px) {
+  .paper-kpis { gap: 8px; }
+  .apple .card.paper-kpi { padding: 10px; }
+  .paper-kpi-head, .paper-kpi-foot { flex-wrap: wrap; gap: 3px; }
+  .paper-kpi-label { white-space: normal; }
+  .paper-kpi-val { font-size: 18px; }
+  .paper-bar { max-width: 30%; }
+  .paper-chart-body { height: 200px; }
 }
 @media (prefers-reduced-motion: reduce) {
+  .apple .index-skel { animation: none; }
   .apple .btn:active:not(:disabled),
   .apple .segmented button:active:not(:disabled) { transform: none; }
   .paper-log-sub > summary::before { transition: none; }

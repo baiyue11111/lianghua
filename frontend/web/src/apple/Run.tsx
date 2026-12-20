@@ -33,9 +33,9 @@ export default function Run({module: picked}: {module: string}) {
   const [accountPath, setAccountPath] = useValue('apple:run', 'accountPath', '');
 
   const catalog = useOperation<StrategyCatalog>('apple:catalog', 'backtest.strategies', {}, true, true, {fresh: 60_000});
-  const {invoke: refreshArchives} = useOperation('apple:archives', 'research.runs', ARCHIVE_QUERY, true, true, {fresh: 30_000});
-  const cliBacktest = useOperation<unknown>('apple:run:cli', 'cli.backtest', {}, true, false);
-  const cliPredict = useOperation<unknown>('apple:run:predict', 'cli.predict', {}, true, false);
+  const {invoke: refreshArchives} = useOperation('apple:archives', 'research.runs', ARCHIVE_QUERY, true, false);
+  const cliBacktest = useOperation<unknown>('apple:run:cli', 'cli.backtest', {config: configPath.trim()}, true, false);
+  const cliPredict = useOperation<unknown>('apple:run:predict', 'cli.predict', {config: predictConfig.trim(), account: accountPath.trim()}, true, false);
   const specs = catalog.value?.items ?? [];
   const spec: StrategySpec | undefined = specs.find(item => item.module === module) ?? specs[0];
   const datasets = catalog.value?.availability?.datasets ?? [];
@@ -65,24 +65,21 @@ export default function Run({module: picked}: {module: string}) {
     // still readable; its result has its own address, one click away.
     void execute.invoke(form);
   }
-  // The archive list is read on arrival; a finished run is a new attempt, so the
-  // list has to be asked again once the job reports it is done.
+  // Only a completed job changes the archive.
   useEffect(() => {
     if (execute.job?.status === 'succeeded') void refreshArchives();
   }, [execute.job?.status, refreshArchives]);
   function submitConfig(event: FormEvent) {
     event.preventDefault();
-    const value = configPath.trim();
-    if (value) void cliBacktest.invoke({config: value});
+    if (configPath.trim()) void cliBacktest.invoke();
   }
   function submitPredict(event: FormEvent) {
     event.preventDefault();
-    const path = predictConfig.trim(), account = accountPath.trim();
-    if (path && account) void cliPredict.invoke({config: path, account});
+    if (predictConfig.trim() && accountPath.trim()) void cliPredict.invoke();
   }
 
   return <>
-    <PageHead eyebrow="Run" title="新建回测"
+    <PageHead title="新建回测"
       actions={<>
         <button className="btn" type="button"
           onClick={() => go(module ? {name: 'strategy', key: strategyId(module, specs)} : {name: 'strategies', list: DEFAULT_LIST})}>
@@ -92,7 +89,7 @@ export default function Run({module: picked}: {module: string}) {
           {catalog.value?.availability?.ready ? '目录就绪' : '目录状态待确认'}</Tag>
       </>} />
 
-    <div className="grid" style={{gridTemplateColumns: 'minmax(0, 1.15fr) minmax(0, 1fr)', alignItems: 'start'}}>
+    <div className="grid g2 columns">
       <Card title="回测配置">
         <form onSubmit={submitRun}>
           <div className="form-grid">
@@ -117,13 +114,10 @@ export default function Run({module: picked}: {module: string}) {
               <input className="input" aria-label="初始资金" inputMode="decimal" value={capital}
                 onChange={event => setCapital(event.target.value)} />
             </label>
-            <label className="field"><span className="lbl">策略说明</span>
-              {/* Read-only text must not be dressed as a field: a boxed, greyed
-                  input reads as something you can type into. */}
-              <div className="muted" style={{fontSize: 12, lineHeight: 1.7, paddingTop: 6}}>
-                {text(spec?.description) ?? '说明未提供'}
-              </div>
-            </label>
+            <details className="field">
+              <summary>策略说明</summary>
+              {text(spec?.description) ?? '说明未提供'}
+            </details>
             <label className="field"><span className="lbl">起始日期</span>
               <input className="input" type="date" aria-label="起始日期" value={start}
                 onChange={event => setStart(event.target.value)} />
@@ -162,7 +156,7 @@ export default function Run({module: picked}: {module: string}) {
         {catalog.error && <Notice tone="error">{errorMessage(catalog.error)}</Notice>}
       </Card>
 
-      <div className="grid" style={{gap: 18}}>
+      <div className="grid">
         <Card title="运行与对比">
           {execute.error && <Notice tone="error">{execute.error}</Notice>}
           {!!job?.gates?.length && (
@@ -217,7 +211,6 @@ export default function Run({module: picked}: {module: string}) {
               <div className="inline" style={{marginTop: 12}}>
                 <button className="btn sm" type="submit"
                   disabled={!configPath.trim() || cliBacktest.status === 'pending'}>按文件运行回测</button>
-                <span className="faint" style={{fontSize: 11}}>参数沿用文件内容</span>
               </div>
             </form>
             {cliBacktest.value != null && <div style={{marginTop: 12}}><KV items={summary(cliBacktest.value, 5)} /></div>}

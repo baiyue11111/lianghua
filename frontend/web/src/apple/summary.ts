@@ -1,4 +1,4 @@
-import {record, text} from '../shared/format';
+import {number, record, text} from '../shared/format';
 
 const labels: Record<string, string> = {
   id: '标识', name: '名称', code: '代码', status: '状态', root: '项目位置',
@@ -25,7 +25,7 @@ export function humanLabel(key: string): string {
 export function safeValue(value: unknown): string {
   if (value === null || value === undefined) return '未提供';
   if (typeof value === 'boolean') return value ? '开启' : '关闭';
-  if (typeof value === 'number') return Number.isFinite(value) ? new Intl.NumberFormat('en-US', {maximumFractionDigits: 4}).format(value) : '未提供';
+  if (typeof value === 'number') return number(value, 4);
   if (typeof value === 'string') {
     const shown = text(value);
     if (shown && !/^[a-f\d]{16,}$/i.test(shown)) return shown;
@@ -48,13 +48,4 @@ export function summary(value: unknown, max = 8): {name: string; value: string}[
 
 export function firstError(...values: (string | undefined)[]): string | undefined {
   return values.find(value => !!value);
-}
-
-export function countOf(value: unknown): number | undefined {
-  if (Array.isArray(value)) return value.length;
-  const data = record(value);
-  for (const key of ['items', 'sources', 'datasets', 'records', 'points']) {
-    if (Array.isArray(data[key])) return (data[key] as unknown[]).length;
-  }
-  return undefined;
 }

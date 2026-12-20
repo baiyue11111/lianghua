@@ -104,3 +104,13 @@ test('semantic presentation and extensions survive the wire unchanged',async()=>
  assert.equal(slot.values.find[0].items[0].代码,'sh.600000');
  core.dispose();
 });
+
+test('registry schemas stay private unless registered for display messages',()=>{
+ const core=createDisplay({...options,events:{'urn:test:type':'form'}});
+ try{
+  const push={...msg({request_id:'push'},{},'event'),correlation_id:null};
+  assert.throws(()=>core.receive({...push,schema:'https://json-schema.org/draft/2020-12/schema'}),/注册 schema/);
+  core.receive(push);
+  assert.equal(core.snapshot().targets.form.messages.length,1);
+ }finally{core.dispose()}
+});
