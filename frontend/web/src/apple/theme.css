@@ -64,6 +64,26 @@
 .apple .side-item[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .apple .side-item .ico { width: 18px; height: 18px; flex: none; display: grid; place-items: center; }
 .apple .side-item .ico svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.apple .side-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid rgba(0,0,0,.055); display: flex; align-items: center; }
+.apple .side-gear { width: 38px; height: 38px; padding: 0; justify-content: center; color: var(--muted); }
+.apple .side-gear:hover { color: var(--fg); }
+
+.apple .settings-stack { display: flex; flex-direction: column; gap: 16px; max-width: 820px; }
+.apple .cred-list { display: flex; flex-direction: column; gap: 18px; }
+.apple .cred-item { padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); display: flex; flex-direction: column; gap: 10px; }
+.apple .cred-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.apple .cred-title { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; color: var(--fg); flex-wrap: wrap; }
+.apple .cred-desc { margin: 5px 0 0; font-size: 13px; color: var(--muted); line-height: 1.5; }
+.apple .cred-link { font-size: 12.5px; color: var(--accent); text-decoration: none; white-space: nowrap; }
+.apple .cred-link:hover { text-decoration: underline; }
+.apple .cred-meta { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.apple .cred-meta code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: rgba(0,0,0,.045); padding: 1px 6px; border-radius: 5px; color: var(--fg); }
+.apple .cred-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.apple .cred-input { flex: 1 1 260px; min-width: 0; height: 34px; padding: 0 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--fg); font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.apple .cred-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.apple .cred-notice { font-size: 12.5px; }
+.apple .cred-notice.ok { color: #16875d; }
+.apple .cred-notice.err { color: #c9342b; }
 
 .apple .content { min-width: 0; padding: 24px 28px 48px; max-width: 1680px; }
 .apple .pagehead { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 20px; overflow-wrap: anywhere; }
@@ -286,7 +306,8 @@ html:has(dialog:modal) { overflow: hidden; }
 }
 @media (max-width: 1020px) {
   .apple .layout { grid-template-columns: minmax(0, 1fr); }
-  .apple .sidebar { position: static; height: auto; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); padding: 6px 12px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .apple .sidebar { position: static; height: auto; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); padding: 6px 12px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .apple .side-foot { margin-top: 0; padding-top: 0; border-top: 0; justify-content: center; }
   .apple .side-item { justify-content: center; }
   .apple .content { padding: 22px 18px 40px; }
   .apple .ops-grid { grid-template-columns: 1fr; }

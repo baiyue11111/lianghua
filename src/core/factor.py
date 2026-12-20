@@ -115,9 +115,24 @@ def resolve_factors(spec: str) -> list[dict]:
     registry = discover_factors()
     token = (spec or "all").strip()
     if not token or token == "all":
+        return [v for _, v in sorted(registry.items()) if v["category"] != "ml_nonlinear"]
+    if token == "all_with_ml":
         return [registry[k] for k in sorted(registry.keys())]
+    if token == "dedup_12":
+        # Core 12 orthogonal factors (drops amplitude_5d [0.91 corr w/ vol_20d] and intraday_5d [0.84 corr w/ ret])
+        dropped = {"amplitude_5d", "intraday_5d"}
+        return [
+            v for k, v in sorted(registry.items())
+            if k not in dropped and v["category"] != "ml_nonlinear"
+        ]
+    if token == "dedup_12_ml":
+        dropped = {"amplitude_5d", "intraday_5d"}
+        return [v for k, v in sorted(registry.items()) if k not in dropped]
     if token == "price_volume":
-        return [v for _, v in sorted(registry.items()) if v["category"] != "fundamental"]
+        return [
+            v for _, v in sorted(registry.items())
+            if v["category"] not in ("fundamental", "ml_nonlinear")
+        ]
     if token == "fundamental_quality":
         wanted = ("ep_value", "roe_quality", "vol_20d", "log_amount_20d", "ret_60d")
         return [registry[k] for k in wanted if k in registry]

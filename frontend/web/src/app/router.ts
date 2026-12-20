@@ -23,7 +23,8 @@ export type Route =
   | {name: 'run'; id: string}
   | {name: 'radar'}
   | {name: 'radarTarget'; target: string}
-  | {name: 'data'};
+  | {name: 'data'}
+  | {name: 'settings'; tab?: 'api' | 'service'};
 
 export const LIST_PAGE = 20;
 
@@ -59,6 +60,10 @@ export function parse(hash: string): Route {
   }
   if (parts[0] === 'paper') return {name: 'paper'};
   if (parts[0] === 'data') return {name: 'data'};
+  if (parts[0] === 'settings') {
+    const tab = query.get('tab') === 'service' ? 'service' : 'api';
+    return {name: 'settings', tab};
+  }
   if (parts[0] === 'market') {
     const code = parts[1] ? decodeURIComponent(parts[1]) : (query.get('code') ?? undefined);
     return code ? {name: 'market', code} : {name: 'market'};
@@ -89,6 +94,7 @@ export function href(route: Route): string {
     case 'radarTarget': return `#/radar/${encodeURIComponent(route.target)}`;
     case 'paper': return '#/paper';
     case 'data': return '#/data';
+    case 'settings': return route.tab && route.tab !== 'api' ? `#/settings?tab=${route.tab}` : '#/settings';
     case 'market': return route.code ? `#/market/${encodeURIComponent(route.code)}` : '#/market';
     default: return '#/market';
   }

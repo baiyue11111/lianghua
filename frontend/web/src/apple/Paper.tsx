@@ -368,7 +368,7 @@ export default function Paper() {
         if (slot !== undefined && base) values[slot] = point.close / base;
       }
       lines.push({
-        name: item.name, type: 'line', data: values, showSymbol: false, connectNulls: true,
+        name: item.name, type: 'line', data: values, showSymbol: chartPoints.length <= 5, symbolSize: 4, connectNulls: true,
         lineStyle: {width: 1.25, color: item.color}, itemStyle: {color: item.color}, z: 3,
       });
     }
