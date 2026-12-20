@@ -102,6 +102,8 @@ _OPERATIONS: tuple[OperationSpec, ...] = (
     OperationSpec("cli.backtest", "write", "cli-backtest", "cli-backtest", "operation", "commands"),
     OperationSpec("cli.predict", "read", "cli-predict", "cli-predict", "resource", "commands"),
     OperationSpec("service.info", "read", "service-info", "service-info", "resource", "commands"),
+    OperationSpec("settings.credentials", "read", "settings-credentials", "settings-credentials", "resource", "commands"),
+    OperationSpec("settings.credentials.save", "write", "settings-credentials", "settings-credentials", "operation", "commands"),
     OperationSpec("paper.report", "read", "paper-report", "paper-report", "resource", "commands"),
     OperationSpec("paper.advance", "write", "paper-advance", "paper-advance", "operation", "commands"),
     OperationSpec("paper.selection", "read", "paper-selection", "paper-selection", "resource", "commands"),
@@ -408,7 +410,7 @@ class Benchmarks:
         return {**spec, 'snapshot_id': digest, 'source_hashes': hashes,
                 'collected_at': None, 'start': start, 'end': end, 'points': points}
 
-    def _chart(self, spec):
+    def _chart(self, spec, start=None, end=None):
         from bisect import bisect_right
         from datetime import time
         from zoneinfo import ZoneInfo
@@ -444,9 +446,18 @@ class Benchmarks:
             if not converted:
                 raise ValueError('基准和汇率没有重叠的观测日期')
             points = converted
+        if start is not None or end is not None:
+            lo = str(start) if start is not None else points[0]['at']
+            hi = str(end) if end is not None else points[-1]['at']
+            if lo > hi:
+                raise ValueError("起始日期不能晚于截止日期")
+            points = [p for p in points if lo <= p['at'] <= hi]
+            if not points:
+                raise ValueError("基准标准行情在请求区间没有数据")
+            return self._result(spec, lo, hi, points, hashes)
         return self._result(spec, points[0]['at'], points[-1]['at'], points, hashes)
 
-    def series(self, identity, start, end, *, dates=None):
+    def series(self, identity, start=None, end=None, *, dates=None):
         from math import isfinite
         if identity not in self.specs:
             raise KeyError(identity)
@@ -473,14 +484,14 @@ class Benchmarks:
             if start > end:
                 raise ValueError("起始日期不能晚于截止日期")
             first, last = date.fromisoformat(str(start)), date.fromisoformat(str(end))
-            # 展示用的对比区间可能落在周末或超出快照末端；这里只对齐到已登记交易日，
-            # 不放宽底层数据校验。请求末端越界时退回倒数第二个交易日（查询需要后续 session）。
-            beyond = last > sessions[-1]
+            # 当请求区间触及或越过基准最新交易日（如模拟盘对比美股时差），直接走只读 _chart 观测切片，
+            # 保留最新有效收盘价，避免被回测重放的 sessions[-2] 规则额外截掉最后一天。
+            if dates is None and last >= sessions[-1]:
+                with self.store.transaction(readonly=True):
+                    return self._chart(spec, start=start, end=end)
             def clamp(day):
                 return sessions[max(0, bisect_right(sessions, day) - 1)]
             first, last = clamp(first), clamp(last)
-            if beyond:
-                last = min(last, sessions[-2])
             if first > last:
                 raise ValueError("起始日期不能晚于截止日期")
             if spec.get('alignment') not in (None, 'previous_close'):
@@ -1959,7 +1970,7 @@ class CommandPort:
                             | set((book.get("session") or book["today"] or {}).get("positions") or ()))
             submission = plan.get("submission")
             if submission:
-                amount20, volume20 = submission["amount20"], submission["volume20"]
+                amount20, volume20 = submission.get("amount20") or {}, submission.get("volume20") or {}
                 if not submission["orders"]:
                     needed = []
             else:
@@ -2377,6 +2388,20 @@ class CommandPort:
         if operation == "service.info":
             return PortResult("resource", "lianghua:service-info",
                               "urn:lianghua:ui:output:service.info:v1", {"root": str(self._root)})
+        if operation == "settings.credentials":
+            from core.credentials import list_providers
+            return PortResult("resource", "lianghua:settings-credentials",
+                              "urn:lianghua:ui:output:settings.credentials:v1",
+                              {"providers": list_providers(root=self._root)})
+        if operation == "settings.credentials.save":
+            from core.credentials import save_key
+            pid = str(data.get("id") or "").strip()
+            val = data.get("value")
+            if val is not None and not isinstance(val, str):
+                raise ValueError("密钥必须为字符串")
+            return PortResult("operation", "lianghua:settings-credentials",
+                              "urn:lianghua:ui:output:settings.credentials.save:v1",
+                              {"providers": save_key(pid, val, root=self._root)})
         if operation == "system.console":
             return self._snapshot if self._snapshot is not None else self._read_console()
         if operation == "paper.reconcile":

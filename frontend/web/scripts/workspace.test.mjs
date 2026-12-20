@@ -223,11 +223,11 @@ test('the sidebar lists destinations, and creating or opening a run is not one',
   // A destination is a place you can be without first choosing an object.
   // "新建回测" is an action and "回测结果" is whatever you last opened, so
   // neither can be a peer of 行情 — they live at #/runs/new and #/runs/<id>.
-  assert.deepEqual(nav.map(n=>n.props['data-od-id']),['nav-paper','nav-market','nav-strategies','nav-radar','nav-data']);
+  assert.deepEqual(nav.map(n=>n.props['data-od-id']),['nav-paper','nav-market','nav-strategies','nav-radar','nav-data','nav-settings']);
   assert.match(tree.html,/行情/);assert.match(tree.html,/中控台/);
   assert.doesNotMatch(tree.html,/数据审核|数据同步|营销/);
   assert.equal(f.calls.length,0);
-  assert.deepEqual(nav.map(n=>n.props.href),['#/paper','#/market','#/strategies','#/radar','#/data']);
+  assert.deepEqual(nav.map(n=>n.props.href),['#/paper','#/market','#/strategies','#/radar','#/data','#/settings']);
   go({name:'radar'});
   assert.deepEqual(routeNow(),{name:'radar'});
   assert.match(f.render().html,/<h1>雷达<\/h1>/);

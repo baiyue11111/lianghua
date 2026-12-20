@@ -10,6 +10,7 @@ import Result from './apple/Result';
 import RunView from './apple/Run';
 import Strategies from './apple/Strategies';
 import StrategyDetail from './apple/StrategyDetail';
+import Settings from './apple/Settings';
 import {Icon} from './apple/ui';
 import './apple/theme.css';
 
@@ -30,6 +31,7 @@ const NAV: {id: string; label: string; icon: ComponentProps<typeof Icon>['name']
 const SECTION: Record<Route['name'], string> = {
   paper: 'paper', market: 'market', radar: 'radar', radarTarget: 'radar', data: 'data',
   strategies: 'strategies', strategy: 'strategies', newRun: 'strategies', run: 'strategies',
+  settings: 'settings',
 };
 
 export default function Workspace() {
@@ -55,6 +57,13 @@ export default function Workspace() {
           data-od-id={`nav-${item.id}`} aria-current={section === item.id ? 'page' : undefined}>
           <span className="ico"><Icon name={item.icon} /></span>{item.label}
         </a>)}
+        <div className="side-foot">
+          <a href={href({name: 'settings', tab: 'api'})} className="side-item side-gear"
+            data-od-id="nav-settings" aria-label="设置" title="设置"
+            aria-current={section === 'settings' ? 'page' : undefined}>
+            <span className="ico"><Icon name="settings" /></span>
+          </a>
+        </div>
       </nav>
 
       <main className={`content${route.name === 'data' ? ' console-page' : route.name === 'paper' ? ' paper-page' : ''}`} data-od-id="workspace">
@@ -67,6 +76,7 @@ export default function Workspace() {
         {route.name === 'radar' && <Radar />}
         {route.name === 'radarTarget' && <Radar id={route.target} />}
         {route.name === 'data' && <Data />}
+        {route.name === 'settings' && <Settings tab={route.tab} />}
       </main>
     </div>
   </div>;

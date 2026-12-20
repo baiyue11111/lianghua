@@ -309,7 +309,7 @@ class Collect:
         return [{
             'key': 'collection', 'label': '行情采集 · 数据源',
             'level': ('error' if errors
-                      else 'warn' if stalled else 'ok' if enabled else 'idle'),
+                      else 'warn' if (stalled or blocked or pending) else 'ok' if enabled else 'idle'),
             'summary': (('自动续采已开启' if enabled else '自动续采未开启')
                         + f' · {len(sources)} 个数据源' if markets else '未登记市场'),
             'facts': facts if markets else [],
@@ -969,13 +969,13 @@ class Collect:
         elif uncovered:
             outcome = 'partial'
         errors = [f"{item['code']}: {item['error']}" for item in failures]
-        if uncovered:
-            # The count is only as meaningful as its scope: same number over a
-            # week is a bug, over a decade is a suspension. Say which one.
-            errors.append(f'{uncovered} expected daily bars are still missing for '
-                          f'{len(uncovered_codes)} {"code" if len(uncovered_codes) == 1 else "codes"} '
-                          f'in {" ".join(uncovered_spans)}')
+        coverage_note = (
+            f'{uncovered} expected daily bars are still missing for '
+            f'{len(uncovered_codes)} {"code" if len(uncovered_codes) == 1 else "codes"} '
+            f'in {" ".join(uncovered_spans)}'
+        ) if uncovered else None
         return {'market': market['scope'], 'outcome': outcome, 'coverage_pending': uncovered,
+                'coverage_note': coverage_note,
                 'blocked_reason': next((job['blocked_reason'] for job in jobs if job.get('blocked_reason')), None),
                 'jobs': jobs, 'failures': failures,
                 'error': '; '.join(errors) or None}

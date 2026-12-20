@@ -141,6 +141,85 @@ def _annual(returns, periods):
     return summary
 
 
+def entry_risk(dates, returns, horizons=(63, 126, 252)):
+    """Start-date sensitivity and underwater recovery risk metrics.
+
+    Measures:
+      - Longest consecutive underwater period (trading days below prior peak)
+      - Rolling holding-period return distribution across every possible entry day
+        (win rate, median, 5th percentile worst-entry return, and absolute minimum).
+    """
+    values = np.asarray(returns, dtype=float)
+    n = values.size
+    if len(dates) != n:
+        raise ValueError("dates and returns must have the same length")
+    if n == 0:
+        return {
+            "max_underwater_days": 0,
+            "current_underwater_days": 0,
+            "max_underwater_span": None,
+            "recovered": True,
+            "max_drawdown": 0.0,
+            "horizons": {},
+        }
+
+    nav = np.cumprod(1.0 + values)
+    peak = 1.0
+    peak_idx = -1
+    cur_days = 0
+    max_days = 0
+    max_span = None
+    max_recovered = True
+    max_dd = 0.0
+
+    for i in range(n):
+        v = float(nav[i])
+        if v >= peak - 1e-12:
+            if cur_days > max_days:
+                max_days = cur_days
+                start_dt = dates[peak_idx] if peak_idx >= 0 else dates[0]
+                max_span = [start_dt, dates[i]]
+                max_recovered = True
+            peak = v
+            peak_idx = i
+            cur_days = 0
+        else:
+            cur_days += 1
+            dd = v / peak - 1.0
+            if dd < max_dd:
+                max_dd = dd
+    if cur_days > max_days:
+        max_days = cur_days
+        start_dt = dates[peak_idx] if peak_idx >= 0 else dates[0]
+        max_span = [start_dt, dates[-1]]
+        max_recovered = False
+
+    nav_pad = np.concatenate(([1.0], nav))
+    horizon_stats = {}
+    for h in horizons:
+        h = int(h)
+        if h <= 0 or n < h:
+            continue
+        fwd = nav_pad[h:] / nav_pad[:-h] - 1.0
+        horizon_stats[str(h)] = {
+            "days": h,
+            "samples": int(fwd.size),
+            "win_rate": float(np.mean(fwd > 0.0)),
+            "median": float(np.median(fwd)),
+            "p05": float(np.percentile(fwd, 5)),
+            "min": float(np.min(fwd)),
+        }
+
+    return {
+        "max_underwater_days": int(max_days),
+        "current_underwater_days": int(cur_days),
+        "max_underwater_span": max_span,
+        "recovered": bool(max_recovered),
+        "max_drawdown": float(max_dd),
+        "horizons": horizon_stats,
+    }
+
+
 def stability(dates, returns, periods=252, split=None):
     values = np.asarray(returns, dtype=float)
     if len(dates) != values.size:
@@ -175,4 +254,5 @@ def stability(dates, returns, periods=252, split=None):
             "positive_years": sum(1 for y in years if y["return"] > 0),
             "worst_year": min(years, key=lambda y: y["return"]) if years else None,
             "rolling_sharpe": {"min": rolling_min, "median": rolling_median},
+            "entry_risk": entry_risk(dates, values),
             "split": after}

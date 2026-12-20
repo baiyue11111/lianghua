@@ -272,9 +272,18 @@ class StrategyGateTests(TestCase):
         from core.factor import discover_factors, resolve_factors
 
         reg = discover_factors()
-        self.assertGreaterEqual(len(reg), 14)
+        self.assertGreaterEqual(len(reg), 16)
         self.assertIn("ep_value", reg)
         self.assertIn("clv", reg)
+        self.assertIn("ml_kmeans_center", reg)
+        self.assertIn("ml_anticrowd_trend", reg)
+        dedup12 = resolve_factors("dedup_12")
+        self.assertEqual(len(dedup12), 12)
+        self.assertNotIn("amplitude_5d", [f["id"] for f in dedup12])
+        self.assertNotIn("intraday_5d", [f["id"] for f in dedup12])
+        dedup12_ml = resolve_factors("dedup_12_ml")
+        self.assertEqual(len(dedup12_ml), 14)
+        self.assertIn("ml_kmeans_center", [f["id"] for f in dedup12_ml])
         pv = resolve_factors("price_volume")
         fq = resolve_factors("fundamental_quality")
         self.assertTrue(all(f["category"] != "fundamental" for f in pv))
@@ -347,6 +356,101 @@ class StrategyGateTests(TestCase):
         # Tied zeros (cash-holding days) must not produce fake correlation
         zeros = np.zeros(100)
         self.assertEqual(_effective_corr(zeros, rng.normal(0, 0.01, 100)), 0.0)
+
+    def test_entry_risk_underwater_and_gate_plugin(self):
+        from core.gate import GateContext, discover_gates, initial_gate_steps, run_gate_phase
+        from core.validation import entry_risk, stability
+
+        # Synthetic 320-day series: rallies, then drops -20% and stays underwater for 40 days, then recovers
+        start = date(2022, 1, 1)
+        days = [(start + timedelta(days=i)).isoformat() for i in range(320)]
+        rets = np.full(320, 0.001, dtype=float)
+        rets[100] = -0.20
+        rets[101:140] = 0.0
+        rets[140] = 0.30  # recovers above prior peak on day 140 -> 40 underwater days (100..139)
+
+        er = entry_risk(days, rets)
+        self.assertEqual(er["max_underwater_days"], 40)
+        self.assertTrue(er["recovered"])
+        self.assertEqual(er["max_underwater_span"], [days[99], days[140]])
+        self.assertIn("252", er["horizons"])
+        self.assertGreater(er["horizons"]["252"]["win_rate"], 0.90)
+
+        # Gate plugin is auto-discovered and evaluates pass/fail cleanly
+        gate_ids = [g["id"] for g in discover_gates()]
+        self.assertIn("entry_risk", gate_ids)
+        stab = stability(days, rets)
+        ctx = GateContext(strategy_id="test_entry", validation_report={"stability": stab})
+        steps = initial_gate_steps()
+        run_gate_phase("post", ctx, steps)
+        by_id = {s["id"]: s for s in steps}
+        self.assertEqual(by_id["entry_risk"]["status"], "pass")
+
+        # Severe prolonged drawdown must fail entry_risk gate
+        bad_rets = np.full(600, -0.001, dtype=float)
+        bad_days = [(start + timedelta(days=i)).isoformat() for i in range(600)]
+        bad_ctx = GateContext(strategy_id="test_bad", validation_report={"stability": stability(bad_days, bad_rets)})
+        bad_steps = initial_gate_steps()
+        run_gate_phase("post", bad_ctx, bad_steps)
+        self.assertEqual({s["id"]: s for s in bad_steps}["entry_risk"]["status"], "fail")
+
+    def test_credentials_store_and_fred_official_json_api(self):
+        from core.credentials import get_key, list_providers, mask_secret, save_key
+        from collect.methods import FredSeries
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.assertEqual(mask_secret("abcdef1234567890"), "abcd••••7890")
+        self.assertEqual(mask_secret("short"), "•••••")
+
+        # Save, read, mask, and clear cleanly in isolated temp root
+        items = save_key("fred", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6", root=root)
+        fred_item = next(p for p in items if p["id"] == "fred")
+        self.assertTrue(fred_item["configured"])
+        self.assertEqual(fred_item["source"], "file")
+        self.assertEqual(fred_item["masked"], "a1b2••••o5p6")
+        self.assertEqual(get_key("fred", root=root), "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6")
+
+        # Official FRED JSON URL, redaction, and observation parsing
+        url = FredSeries.url("NASDAQCOM", "2026-12-01", "2026-12-19", api_key="secret1234567890")
+        self.assertIn("https://api.stlouisfed.org/fred/series/observations?", url)
+        self.assertIn("file_type=json", url)
+        self.assertNotIn("secret1234567890", FredSeries.redact_url(url))
+
+        sample_json = json.dumps({
+            "observations": [
+                {"date": "2026-12-16", "value": "23448.50"},
+                {"date": "2026-12-17", "value": "."},
+                {"date": "2026-12-18", "value": "24420.18"},
+            ]
+        })
+        collector = FredSeries({}, transport=lambda _u: sample_json)
+        res = collector.collect({
+            "codes": ["fred.nasdaqcom"],
+            "start": "2026-12-16",
+            "end": "2026-12-18",
+            "api_key": "secret1234567890",
+        })
+        self.assertEqual(len(res["records"]), 2)
+        self.assertEqual(res["records"][0]["close"], 23448.50)
+        self.assertNotIn("secret1234567890", res["raw"][0]["request"]["url"])
+
+        # A failing request must not leak the key through the exception text
+        import requests
+        from unittest import mock
+
+        class _Boom:
+            def get(self, *_a, **_k):
+                raise requests.HTTPError("403 Client Error: Forbidden for url: " + url)
+
+        with mock.patch("collect.methods.session", return_value=_Boom()):
+            with self.assertRaises(requests.HTTPError) as caught:
+                FredSeries.response(url)
+        self.assertNotIn("secret1234567890", str(caught.exception))
+
+        # Clear key restores unconfigured state
+        cleared = save_key("fred", "", root=root)
+        self.assertFalse(next(p for p in cleared if p["id"] == "fred")["configured"])
+        self.assertGreaterEqual(len(list_providers(root=root)), 2)
 
 
 

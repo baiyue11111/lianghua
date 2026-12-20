@@ -476,7 +476,11 @@ def execute_open_quotes(
     from copy import copy
     from core.calculation import FeeBreakdown
 
-    submission = plan.setdefault("submission", {"orders": [], "cancelled": [], "at": current_now.isoformat()})
+    submission = plan.setdefault(
+        "submission",
+        {"orders": [], "cancelled": [], "at": current_now.isoformat(),
+         "amount20": amount20, "volume20": volume20},
+    )
     arrived = datetime.fromisoformat(submission["at"])
     if current_now <= arrived and orders:
         return _summary(document)
@@ -596,7 +600,7 @@ def compare_close(root, previous, row, rules, limits, daily, previous_closes):
     day = date.fromisoformat(row["at"])
     marks = {sym: Decimal(str(bar.open)) for sym, bar in daily.items()}
     account, _, fills = _execute(previous, plan["orders"], rules, limits, date.fromisoformat(plan["as_of"]),
-        day, daily, previous_closes, marks, inputs["amount20"], inputs["volume20"], document["initial_cash"], date.fromisoformat(plan["as_of"]))
+        day, daily, previous_closes, marks, inputs.get("amount20") or {}, inputs.get("volume20") or {}, document["initial_cash"], date.fromisoformat(plan["as_of"]))
     equity = account.cash + sum(Decimal(str(daily[lot.symbol].close)) * lot.shares for lot in account.lots)
     delta = Decimal(str(row["equity"])) - equity
     result = {"equity": float(equity), "pnl": float(equity - Decimal(str(previous["equity"]))),

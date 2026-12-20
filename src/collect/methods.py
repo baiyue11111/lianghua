@@ -47,7 +47,19 @@ def session():
         with _HTTP_LOCK:
             if _HTTP_SESSION is None:
                 import requests
-                _HTTP_SESSION = requests.Session()
+                from requests.adapters import HTTPAdapter
+                from urllib3.util.retry import Retry
+                retry = Retry(
+                    total=3, connect=3, read=2, status=3, backoff_factor=0.5,
+                    status_forcelist=(429, 500, 502, 503, 504),
+                    allowed_methods=("GET", "HEAD"),
+                    respect_retry_after_header=True,
+                )
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=retry)
+                s = requests.Session()
+                s.mount("http://", adapter)
+                s.mount("https://", adapter)
+                _HTTP_SESSION = s
     return _HTTP_SESSION
 
 # Relative slack on the daily open/close-in-range test; see Methods.daily_rows.
@@ -3662,35 +3674,75 @@ class EastmoneyFactors:
 
 
 class FredSeries:
-    """FRED daily observations; gaps remain gaps, never synthetic trade bars."""
+    """FRED daily observations; uses official JSON API when FRED_API_KEY is configured, else CSV fallback."""
 
     def __init__(self, config, transport=None):
         self.transport = self.get if transport is None else transport
 
     @staticmethod
-    def url(series, start, end):
+    def api_key():
+        from core.credentials import get_key
+        return get_key("fred")
+
+    @staticmethod
+    def url(series, start, end, *, api_key=None):
+        key = api_key if api_key is not None else FredSeries.api_key()
+        if key:
+            query = urlencode({
+                "series_id": series,
+                "observation_start": start,
+                "observation_end": end,
+                "api_key": key,
+                "file_type": "json",
+            })
+            return "https://api.stlouisfed.org/fred/series/observations?" + query
         query = urlencode({"id": series, "cosd": start, "coed": end})
         return "https://fred.stlouisfed.org/graph/fredgraph.csv?" + query
 
     @staticmethod
+    def redact_url(url):
+        return re.sub(r"(api_key=)[^&]+", r"\1***", str(url))
+
+    @staticmethod
     def response(url, headers=None):
-        response = session().get(url, headers=headers, timeout=DEFAULT_TIMEOUT)
-        response.raise_for_status()
+        # Exceptions from requests embed the full URL; with the official API that URL carries the
+        # key, and it would otherwise reach job errors, the console card and the service log.
+        try:
+            response = session().get(url, headers=headers, timeout=DEFAULT_TIMEOUT)
+            response.raise_for_status()
+        except OSError as error:
+            raise type(error)(FredSeries.redact_url(error)) from None
         return response
 
     @staticmethod
     def get(url):
         return FredSeries.response(url).text
 
-    def collect(self, request):
+    @staticmethod
+    def parse_rows(text, series):
+        """Parse either official FRED JSON observations or legacy fredgraph.csv text into (date_str, val_str) pairs."""
+        stripped = text.lstrip()
+        if stripped.startswith("{"):
+            data = json.loads(stripped)
+            obs = data.get("observations")
+            if not isinstance(obs, list):
+                raise ValueError("FRED JSON response missing observations")
+            return [(str(item["date"]), str(item.get("value", ""))) for item in obs]
         import csv
         import io
+        rows = csv.DictReader(io.StringIO(text))
+        if rows.fieldnames != ['observation_date', series]:
+            raise ValueError('FRED response series identity differs')
+        return [(row['observation_date'], row[series]) for row in rows]
+
+    def collect(self, request):
         codes = Methods._request_items(request['codes'], 'codes')
         if request.get('fields', ['close']) != ['close']:
             raise ValueError('FRED series only provides close')
         start, end = date.fromisoformat(request['start']), date.fromisoformat(request['end'])
         if start > end:
             raise ValueError('series date range is reversed')
+        key = request.get('api_key') or self.api_key()
         records, raw, sessions = [], [], set()
         for code in codes:
             code = normalize_security_id(code)
@@ -3698,22 +3750,20 @@ class FredSeries:
             if market != 'fred' or not re.fullmatch(r'[a-z][a-z0-9_]*', series):
                 raise ValueError('FRED series identity is invalid')
             series = series.upper()
-            url = self.url(series, start, end)
+            url = self.url(series, start, end, api_key=key)
             text = self.transport(url)
-            rows = csv.DictReader(io.StringIO(text))
-            if rows.fieldnames != ['observation_date', series]:
-                raise ValueError('FRED response series identity differs')
-            raw.append({'provider': 'FRED', 'request': {'url': url}, 'response': text})
+            pairs = self.parse_rows(text, series)
+            raw.append({'provider': 'FRED', 'request': {'url': self.redact_url(url)}, 'response': text})
             previous = None
             count = 0
-            for row in rows:
-                day = date.fromisoformat(row['observation_date'])
+            for obs_date, raw_val in pairs:
+                day = date.fromisoformat(obs_date)
                 if not start <= day <= end or previous is not None and day <= previous:
                     raise ValueError('FRED dates must be unique, ordered and inside request')
                 previous = day
-                if row[series] in ('', '.'):
+                if raw_val in ('', '.'):
                     continue
-                value = float(row[series])
+                value = float(raw_val)
                 if not isfinite(value) or value <= 0:
                     raise ValueError('FRED close must be finite and positive')
                 records.append({'code': code, 'date': day.isoformat(), 'close': value})
@@ -4715,11 +4765,11 @@ class IndexMembersImport:
 
     @staticmethod
     def _fetch_tushare(request: Mapping, *, timeout: int = DEFAULT_TIMEOUT) -> tuple[list[dict], list[dict]]:
-        import os
+        from core.credentials import get_key
 
-        token = str(request.get("token") or os.environ.get("TUSHARE_TOKEN") or "").strip()
+        token = str(request.get("token") or get_key("tushare") or "").strip()
         if not token:
-            raise ValueError("Tushare token is required via request['token'] or TUSHARE_TOKEN")
+            raise ValueError("Tushare token is required via 设置 → API 密钥, request['token'], or TUSHARE_TOKEN")
         index_id = _normalize_index_id(request.get("index_id") or "csi1000")
         index_code = str(request.get("index_code") or _TUSHARE_INDEX_CODES.get(index_id) or "").strip()
         if not index_code:

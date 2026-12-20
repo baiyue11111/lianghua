@@ -279,10 +279,24 @@ class MacroRadar:
 
     def _fred_series(self, series, today_ny, days=420):
         url = FredSeries.url(series, today_ny - timedelta(days=days), today_ny)
+        def _parse(text):
+            if text.lstrip().startswith('{'):
+                pts = []
+                for obs_date, raw_val in FredSeries.parse_rows(text, series):
+                    if raw_val in ('', '.'):
+                        continue
+                    try:
+                        v = float(raw_val)
+                    except ValueError:
+                        continue
+                    if isfinite(v):
+                        pts.append((obs_date, v))
+                return pts
+            return parse_series_csv(text)
         try:
-            return self._http_get(url, parser=parse_series_csv, key=series, request=FredSeries.response)
+            return self._http_get(url, parser=_parse, key=series, request=FredSeries.response)
         except OSError as error:
-            _log.warning('FRED %s: %s', series, error)
+            _log.warning('FRED %s: %s', series, FredSeries.redact_url(error))
             return []
 
     def vix_metric(self, *, now_utc=None):
