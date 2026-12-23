@@ -9092,7 +9092,7 @@ var defs = {
   // start/end are optional: omitted means the benchmark's own stored span, so a
   // chart never has to guess a window. Existing callers may still pass a range.
   "research.benchmark": { input: object2({ id: text, start: text, end: text }, ["id"]) },
-  "radar.scan": { input: object2({ q: text }, []) },
+  "radar.scan": { input: object2({ q: text, summary_only: boolean }, []) },
   "radar.flow": { input: object2({ day: text, q: text, limit: { type: "integer", minimum: 1, maximum: 500 }, min_ratio: { type: "number", exclusiveMinimum: 1 }, min_amount: { type: "number", minimum: 0 }, min_breadth: { type: "integer", minimum: 1 } }, []) },
   "radar.intraday": { input: object2({ day: text, codes: { type: "array", items: text } }, []) },
   "radar.daily": { input: object2({ days: { type: "integer", minimum: 1, maximum: 120 }, min_ratio: { type: "number", exclusiveMinimum: 1 }, min_amount: { type: "number", minimum: 0 }, min_breadth: { type: "integer", minimum: 1 } }, []) },

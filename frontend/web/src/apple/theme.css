@@ -1025,6 +1025,37 @@ html:has(dialog:modal) { overflow: hidden; }
 .apple .radar-vix-delta .muted { font-size: 10px; }
 .apple .radar-vix-spark { flex: 1 1 0; min-width: 36px; }
 .apple .radar-vix-spark .trend { min-width: 0; }
+.apple .nt-verdict {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.apple .nt-verdict-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.apple .nt-verdict-title { font-size: 15px; font-weight: 650; letter-spacing: -.02em; }
+.apple .nt-verdict-title.entry { color: var(--up); }
+.apple .nt-verdict-title.exit { color: var(--down); }
+.apple .nt-meter-bar {
+  display: flex; height: 7px; border-radius: 999px; overflow: hidden;
+  background: rgba(0, 0, 0, .06); gap: 1px;
+}
+.apple .nt-meter-entry { background: #d93025; transition: width .24s ease; }
+.apple .nt-meter-exit { background: #16875d; transition: width .24s ease; }
+.apple .nt-meter-labels {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.apple .nt-factors {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px;
+}
+.apple .nt-factor {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 8px; border-radius: 8px; font-size: 11px;
+  background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+}
+.apple .nt-factor b { color: var(--fg); font-weight: 600; }
 @media (prefers-reduced-motion: reduce) {
   .apple .radar-note > summary::before { transition: none; }
+  .apple .nt-meter-entry, .apple .nt-meter-exit { transition: none; }
 }

@@ -194,13 +194,14 @@ def parse_polymarket_events(payload, limit=12):
 
 def score_series(pts, *, key, label, unit='', source=None, expected_as_of=None,
                  high_pct=0.85, low_pct=0.20, high_abs=None, low_abs=None,
-                 invert=False, positive_only=True, labels=('偏高', '偏低', '常态')):
+                 invert=False, positive_only=True, labels=('偏高', '偏低', '常态'),
+                 chart='line', signs=None, extras=None):
     """Compute level, delta, trailing-year percentile, regime, and 40-day trend."""
     clean = [point for point in pts if isfinite(point[1]) and (not positive_only or point[1] > 0)]
     if not clean:
         return dict(key=key, label=label, unit=unit, source=source, as_of=None, expected_as_of=expected_as_of,
                     lagging=True, level=None, change=None, pct=None, regime='未知', state='unavailable',
-                    days=[], available=False)
+                    chart=chart, days=[], available=False)
     as_of, level = clean[-1]
     ranked = sorted(v for _, v in clean[-250:])
     pct = bisect_right(ranked, level) / len(ranked)
@@ -209,12 +210,18 @@ def score_series(pts, *, key, label, unit='', source=None, expected_as_of=None,
     is_low = pct <= low_pct or (low_abs is not None and level <= low_abs)
     regime = labels[0] if is_high else (labels[1] if is_low else labels[2])
     stress = is_low if invert else is_high
-    tail = [{'date': d, 'close': round(v, 4), 'pct': round(bisect_right(ranked, v) / len(ranked), 4)}
-            for d, v in clean[-40:]]
+    tail = []
+    for d, v in clean[-40:]:
+        point = {'date': d, 'close': round(v, 4), 'pct': round(bisect_right(ranked, v) / len(ranked), 4)}
+        if signs is not None and d in signs:
+            point['sign'] = int(signs[d])
+        if extras is not None and d in extras:
+            point.update(extras[d])
+        tail.append(point)
     return dict(key=key, label=label, unit=unit, source=source, as_of=as_of, expected_as_of=expected_as_of,
                 lagging=bool(expected_as_of and as_of < expected_as_of), level=round(level, 4),
                 change=round(change, 4) if change is not None else None, pct=round(pct, 4),
-                regime=regime, state='signal' if stress else 'clear', days=tail, available=True)
+                regime=regime, state='signal' if stress else 'clear', chart=chart, days=tail, available=True)
 
 
 def compute_net_liquidity(walcl, wtregen, rrp):
@@ -467,11 +474,14 @@ class MacroRadar:
         ma20 = [(iso(r['d']), float(r['above_ma20'])) for r in rows if r['above_ma20'] is not None]
         amt = [(iso(r['d']), float(r['amt_tril'])) for r in rows if r['amt_tril'] is not None]
         top5 = [(iso(r['d']), float(r['top5_pct'])) for r in rows if r['top5_pct'] is not None]
+        adv_signs = {iso(r['d']): (1 if float(r['adv_pct']) >= 50.0 else -1) for r in rows if r['adv_pct'] is not None}
+        adv_extras = {iso(r['d']): {'adv_pct': round(float(r['adv_pct']), 1)} for r in rows if r['adv_pct'] is not None}
         metrics = [
             score_series(ma20, key='cn_above_ma20', label='A股站上 MA20 占比', unit='%', source='本地 cn_a',
                          high_pct=0.90, low_pct=0.10, high_abs=80.0, low_abs=20.0, invert=True, labels=('过热', '冰点超卖', '中性')),
             score_series(amt, key='cn_turnover', label='全市场日成交额', unit='万亿', source='本地 cn_a',
-                         high_pct=0.90, low_pct=0.15, labels=('放量活跃', '地量冷清', '常态')),
+                         high_pct=0.90, low_pct=0.15, labels=('放量活跃', '地量冷清', '常态'),
+                         chart='volume_bar', signs=adv_signs, extras=adv_extras),
             score_series(top5, key='cn_crowd_top5', label='前 5% 成交拥挤度', unit='%', source='本地 cn_a',
                          high_pct=0.90, low_pct=0.15, labels=('高度抱团', '分散轮动', '常态')),
         ]

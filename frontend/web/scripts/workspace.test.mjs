@@ -231,7 +231,7 @@ test('the sidebar lists destinations, and creating or opening a run is not one',
   go({name:'radar'});
   assert.deepEqual(routeNow(),{name:'radar'});
   assert.match(f.render().html,/<h1>雷达<\/h1>/);
-  const dailyLink=find(f.render(),'国家队入场');
+  const dailyLink=find(f.render(),'国家队进出场');
   assert.equal(dailyLink.href,'#/radar/daily');
   go({name:'radarTarget',target:'daily'});
   assert.deepEqual(routeNow(),{name:'radarTarget',target:'daily'});
@@ -662,5 +662,71 @@ test('paper dual-track renders standby live account, promotion approval banner a
    assert.match(arenaHtml,/15\/63 日/);
    assert.match(arenaHtml,/已毕业/);
   }finally{fArena.core.dispose()}
+ }finally{go({name:'market'});f.core.dispose()}
+});
+
+test('radar renders entry/exit confidence meter and ECharts red/green volume bars',async()=>{
+ const day='2026-12-23', prior='2026-12-22';
+ const buyJudge={direction:'entry',entry_confidence:78,exit_confidence:6,neutral_confidence:16,confidence:78,
+  verdict_label:'高确信度 · 国家队进场（78%）',basis:'daily+intraday',summary:'高确信度进场',
+  factors:[{label:'BVC 量价方向',score:88,detail:'偏买盘承接（+0.76）'}]};
+ const sellJudge={direction:'exit',entry_confidence:8,exit_confidence:74,neutral_confidence:18,confidence:74,
+  verdict_label:'高确信度 · 国家队离场（74%）',basis:'daily',summary:'高确信度离场',factors:[]};
+ const dayRow={date:day,verdict:'signal',funds:[{code:'sh.510300',name:'沪深300ETF',amount:160e8,baseline:60e8,ratio:2.67,year_pct:0.96,active:true,return_pct:0.012,sign:1}],
+  reason:'6/12 同步放量',active_count:6,scored:12,total_amount:600e8,total_all_amount:820e8,baseline_all_amount:400e8,basket_return:0.012,basket_ratio:2.05,sign:1,judgment:buyJudge};
+ const priorRow={...dayRow,date:prior,basket_return:-0.018,sign:-1,judgment:sellJudge};
+ const intra={date:day,state:'signal',signal:true,burst_count:6,scored_count:12,judgment:buyJudge,items:[{
+  code:'sh.510300',name:'沪深300ETF',at:'20261223141000000',amount:160e8,ratio:1.35,residual_share:0.35,status:'surge',
+  flow_direction:'entry',window_return:0.0042,window:[0,2],
+  series:[
+   {at:'20261223140500000',amount:2e8,open:4.0,close:4.01,vwap:4.005,sign:1},
+   {at:'20261223141000000',amount:12e8,open:4.01,close:4.03,vwap:4.018,sign:1},
+   {at:'20261223141500000',amount:4e8,open:4.03,close:4.02,vwap:4.019,sign:-1},
+  ]}]};
+ const chinaBoard={ids:['china_pulse'],cards:[{id:'china_pulse',title:'国内政策与 A 股温度',hint:'A股宽度',state:'clear',summary:'中性',note:'说明',as_of:day,events:[],metrics:[
+  {key:'cn_turnover',label:'全市场日成交额',unit:'万亿',source:'本地 cn_a',as_of:day,level:1.82,change:0.12,pct:0.88,regime:'常态',state:'clear',chart:'volume_bar',available:true,
+   days:[{date:prior,close:1.70,pct:0.7,sign:-1,adv_pct:35},{date:day,close:1.82,pct:0.88,sign:1,adv_pct:68}]}
+ ]}]};
+ const f=fixture({
+  'radar.flow':{state:'signal',as_of:day,watermark:day,items:[],judgment:buyJudge},
+  'radar.intraday':intra,
+  'radar.scan':{as_of:null,items:[],total_count:1773,surge_count:0},
+  'radar.daily':{state:'signal',watermark:day,as_of:day,days:[dayRow,priorRow]},
+  'radar.board':chinaBoard,
+ });
+ try{
+  go({name:'radar'});
+  await f.read('apple:radar:flow','radar.flow');
+  await f.read('apple:radar:intraday:'+day,'radar.intraday',{day});
+  await f.read('apple:radar:scan','radar.scan',{summary_only:true});
+  const overviewHtml=f.render().html.replaceAll('<!-- -->','');
+  assert.match(overviewHtml,/高确信度 · 国家队进场（78%）/);
+  assert.match(overviewHtml,/进场 78%/);
+  assert.match(overviewHtml,/离场 6%/);
+  assert.match(overviewHtml,/1773 只监测中/);
+
+  go({name:'radarTarget',target:'daily'});
+  await f.read('apple:radar:daily','radar.daily',{days:40});
+  const dailyTree=f.render();
+  const dailyOpt=dailyTree.nodes.find(n=>n.props.option)?.props.option;
+  assert.equal(dailyOpt.series[0].type,'bar');
+  assert.equal(dailyOpt.series[0].data[0].itemStyle.color,'#16875d');
+  assert.equal(dailyOpt.series[0].data[1].itemStyle.color,'#d93025');
+  assert.match(dailyTree.html.replaceAll('<!-- -->',''),/离场 74%/);
+
+  go({name:'radarTarget',target:day});
+  const dayTree=f.render();
+  const intraOpt=dayTree.nodes.find(n=>n.props.option)?.props.option;
+  assert.ok(intraOpt.series.some(s=>s.type==='bar'&&s.name==='5分钟成交额'));
+  assert.ok(intraOpt.series.some(s=>s.type==='line'&&s.name==='均价'));
+  assert.match(dayTree.html.replaceAll('<!-- -->',''),/BVC 量价方向/);
+
+  go({name:'radarTarget',target:'china_pulse'});
+  await f.read('apple:radar:board:china_pulse','radar.board',{id:'china_pulse'});
+  const macroTree=f.render();
+  const macroOpt=macroTree.nodes.find(n=>n.props.option)?.props.option;
+  assert.equal(macroOpt.series[0].type,'bar');
+  assert.equal(macroOpt.series[0].data[0].itemStyle.color,'rgba(22,135,93,0.68)');
+  assert.equal(macroOpt.series[0].data[1].itemStyle.color,'#d93025');
  }finally{go({name:'market'});f.core.dispose()}
 });

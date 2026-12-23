@@ -1,11 +1,16 @@
 import {useEffect, useEffectEvent, useRef, useState} from 'react';
 import type {ECharts, EChartsCoreOption} from 'echarts/core';
 
-export default function Chart({option, height = 300}: {option: EChartsCoreOption; height?: number | string}) {
+export default function Chart({option, height = 300, onSelect}: {
+  option: EChartsCoreOption;
+  height?: number | string;
+  onSelect?: (index: number) => void;
+}) {
   const host = useRef<HTMLDivElement>(null);
   const chart = useRef<ECharts | null>(null);
   const [failed, setFailed] = useState(false);
   const draw = useEffectEvent(() => chart.current?.setOption(option, true));
+  const handleSelect = useEffectEvent((index: number) => onSelect?.(index));
 
   useEffect(() => {
     const node = host.current!;
@@ -16,7 +21,11 @@ export default function Chart({option, height = 300}: {option: EChartsCoreOption
     let active = true;
     import('./echarts').then(({init}) => {
       if (!active) return;
-      chart.current = init(node);
+      const instance = init(node);
+      chart.current = instance;
+      instance.on('click', (params: {dataIndex?: number}) => {
+        if (typeof params.dataIndex === 'number') handleSelect(params.dataIndex);
+      });
       observer.observe(node);
       draw();
     }).catch(() => { if (active) setFailed(true); });

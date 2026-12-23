@@ -731,3 +731,139 @@ class FedRadarTests(unittest.TestCase):
             results = list(pool.map(lambda _: radar.card('fed_liquidity', force=True), range(4)))
         build.assert_called_once()
         self.assertTrue(all(result is results[0] for result in results))
+
+
+class NationalTeamDirectionAndBarTests(unittest.TestCase):
+    """Directional entry/exit confidence scoring, summary_only scan, and turnover bar metadata."""
+
+    def test_bvc_intraday_and_fusion_distinguish_entry_exit_and_quiet(self):
+        from collect.intraday import analyse, score_national_team
+
+        # 1. Buying burst (afternoon surge lifting price with positive BVC & VWAP)
+        amounts = [1e8] * 48
+        opens, highs, lows, closes, vols = [], [], [], [], []
+        p = 4.00
+        for i in range(48):
+            if 36 <= i < 42:
+                amounts[i] = 12e8
+                o, c = p, p * 1.004
+                h, l = c * 1.001, o * 0.999
+            else:
+                o, c = p, p * 0.9997
+                h, l = max(o, c) * 1.0005, min(o, c) * 0.9995
+            opens.append(o); highs.append(h); lows.append(l); closes.append(c); vols.append(amounts[i] / c)
+            p = c
+        buy_r = analyse(amounts, opens=opens, highs=highs, lows=lows, closes=closes, volumes=vols)
+        self.assertTrue(buy_r['burst'])
+        self.assertEqual(buy_r['flow_direction'], 'entry')
+        self.assertGreater(buy_r['flow_score'], 0.3)
+        self.assertEqual(buy_r['bar_signs'][37], 1)
+        self.assertIsNotNone(buy_r['vwap'][-1])
+
+        buy_daily = {
+            'active_count': 6, 'scored': 12, 'total_all_amount': 800e8, 'baseline_all_amount': 350e8,
+            'funds': [{'amount': 120e8, 'baseline': 50e8, 'ratio': 2.4, 'year_pct': 0.96,
+                       'active': True, 'clv': 0.72, 'intraday_return': 0.015, 'return_pct': 0.012, 'ret_20d': -0.06}] * 6,
+        }
+        buy_intra = {
+            'burst_count': 6, 'scored_count': 12, 'min_breadth': 5, 'signal': True,
+            'items': [{'amount': 100e8, 'residual_share': 0.28, 'flow_score': buy_r['flow_score'],
+                       'window': [36, 39]}] * 6,
+        }
+        j_buy = score_national_team(buy_daily, buy_intra, min_breadth=5)
+        self.assertEqual(j_buy['direction'], 'entry')
+        self.assertEqual(j_buy['entry_confidence'] + j_buy['exit_confidence'] + j_buy['neutral_confidence'], 100)
+        self.assertGreaterEqual(j_buy['entry_confidence'], 70)
+        self.assertGreater(j_buy['entry_confidence'], j_buy['exit_confidence'] + 40)
+        self.assertIn('进场', j_buy['verdict_label'])
+
+        # 2. Selling / distribution burst (rally fade under heavy volume)
+        s_opens, s_highs, s_lows, s_closes, s_vols = [], [], [], [], []
+        p = 4.20
+        for i in range(48):
+            if 36 <= i < 42:
+                o, c = p, p * 0.995
+                h, l = o * 1.001, c * 0.999
+            else:
+                o, c = p, p * 1.0002
+                h, l = max(o, c) * 1.0005, min(o, c) * 0.9995
+            s_opens.append(o); s_highs.append(h); s_lows.append(l); s_closes.append(c); s_vols.append(amounts[i] / c)
+            p = c
+        sell_r = analyse(amounts, opens=s_opens, highs=s_highs, lows=s_lows, closes=s_closes, volumes=s_vols)
+        self.assertTrue(sell_r['burst'])
+        self.assertEqual(sell_r['flow_direction'], 'exit')
+        self.assertLess(sell_r['flow_score'], -0.3)
+        self.assertEqual(sell_r['bar_signs'][37], -1)
+
+        sell_daily = {
+            'active_count': 7, 'scored': 12, 'total_all_amount': 900e8, 'baseline_all_amount': 350e8,
+            'funds': [{'amount': 130e8, 'baseline': 50e8, 'ratio': 2.6, 'year_pct': 0.98,
+                       'active': True, 'clv': -0.78, 'intraday_return': -0.018, 'return_pct': -0.012, 'ret_20d': 0.12}] * 7,
+        }
+        sell_intra = {
+            'burst_count': 6, 'scored_count': 12, 'min_breadth': 5, 'signal': True,
+            'items': [{'amount': 110e8, 'residual_share': 0.26, 'flow_score': sell_r['flow_score'],
+                       'window': [36, 39]}] * 6,
+        }
+        j_sell = score_national_team(sell_daily, sell_intra, min_breadth=5)
+        self.assertEqual(j_sell['direction'], 'exit')
+        self.assertEqual(j_sell['entry_confidence'] + j_sell['exit_confidence'] + j_sell['neutral_confidence'], 100)
+        self.assertGreaterEqual(j_sell['exit_confidence'], 70)
+        self.assertGreater(j_sell['exit_confidence'], j_sell['entry_confidence'] + 40)
+        self.assertIn('离场', j_sell['verdict_label'])
+
+        # 3. Quiet day
+        quiet = score_national_team(
+            {'active_count': 0, 'scored': 12, 'total_all_amount': 200e8, 'baseline_all_amount': 210e8, 'funds': []},
+            {'burst_count': 0, 'scored_count': 12, 'min_breadth': 5, 'signal': False, 'items': []},
+        )
+        self.assertEqual(quiet['direction'], 'neutral')
+        self.assertGreaterEqual(quiet['neutral_confidence'], 85)
+        self.assertLessEqual(quiet['entry_confidence'], 10)
+        self.assertLessEqual(quiet['exit_confidence'], 10)
+
+    def test_scan_summary_only_and_china_turnover_bar_metadata(self):
+        with TemporaryDirectory() as folder, closing(build_data(Path(folder))) as data:
+            rule = {'id': 'turnover', 'source': 'snapshots', 'catalogue': 'securities',
+                    'name_field': 'name', 'timezone': 'Asia/Shanghai', 'window_days': 20,
+                    'min_samples': 5, 'threshold': 3, 'tolerance_seconds': 300,
+                    'calendar': 'calendar:test'}
+            data.update_registry(lambda _: {'sources': [
+                {'id': 'snapshots'}, {'id': 'securities'},
+                {'id': 'daily', 'storage_id': 'cn_a'},
+            ], 'radars': [rule]})
+            data.save_calendar('test', {'sessions': SESSIONS,
+                'coverage': [{'start': SESSIONS[0], 'end': SESSIONS[-1]}]})
+            data.put_rows('catalogue', [
+                {'code': 'sh.510999', 'name': 'Surge ETF'},
+                {'code': 'sz.159888', 'name': 'Quiet ETF'},
+            ], keys=('code',))
+            data.bind('securities', 'records', 'lake:catalogue')
+            data.put_rows('observations', [
+                *quotes(),
+                {'code': 'sh.510999', 'data_at': NOW.isoformat(), 'price': 2, 'amount': 300, 'volume': 150},
+                {'code': 'sz.159888', 'data_at': NOW.isoformat(), 'price': 2, 'amount': 10, 'volume': 5},
+            ], keys=('code', 'data_at'))
+            data.bind('snapshots', 'records', 'lake:observations')
+            days = [f'2026-11-{d:02d}' for d in range(1, 26)]
+            bars = [{'code': f'sh.60000{i}', 'date': day,
+                     'close': 10.0 + (idx * 0.2 if idx % 2 == 0 else -idx * 0.1), 'amount': 1e8 * (i + 1)}
+                    for i in range(5) for idx, day in enumerate(days)]
+            data.put_rows('cn_a_bars', bars, keys=('code', 'date'))
+            data.bind('cn_a', 'bars', 'lake:cn_a_bars')
+            radar = Radar(data)
+            try:
+                with patch('radar.datetime') as clock:
+                    clock.now.return_value = NOW
+                    clock.fromisoformat.side_effect = datetime.fromisoformat
+                    clock.combine.side_effect = datetime.combine
+                    summary = radar.handle('radar.scan', {'summary_only': True})
+                self.assertEqual(summary['total_count'], 2)
+                self.assertEqual(summary['surge_count'], 1)
+                self.assertEqual([i['code'] for i in summary['items']], ['sh.510999'])
+                metrics, _ = radar.macro._china_breadth_metrics()
+                turnover_m = next(m for m in metrics if m['key'] == 'cn_turnover')
+                self.assertEqual(turnover_m['chart'], 'volume_bar')
+                self.assertTrue(all(pt['sign'] in (1, -1) and 'adv_pct' in pt for pt in turnover_m['days']))
+            finally:
+                radar.close()
