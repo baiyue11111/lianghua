@@ -1277,6 +1277,19 @@ class Methods:
                 sessions = result["calendar"]["sessions"]
                 req_start, req_end = frozen_request.get("start"), frozen_request.get("end")
                 if req_start and req_end and sessions:
+                    from zoneinfo import ZoneInfo
+                    now_cn = datetime.now(ZoneInfo("Asia/Shanghai"))
+                    today_cn = now_cn.date().isoformat()
+                    max_last_d = max((last_d for _, last_d in bounds.values() if last_d), default="")
+                    today_settled = (
+                        max_last_d >= today_cn
+                        or now_cn.hour > 15
+                        or (now_cn.hour == 15 and now_cn.minute >= 30)
+                    )
+                    settled_end = (
+                        today_cn if today_settled
+                        else (now_cn.date() - timedelta(days=1)).isoformat()
+                    )
                     traded_by_code = {}
                     for row in result["records"]:
                         if row.get("code") and row.get("date"):
@@ -1284,13 +1297,18 @@ class Methods:
                     spans = []
                     for raw_code, (first_d, last_d) in bounds.items():
                         code = self._code_key(raw_code)
-                        lo, hi = max(req_start, first_d), min(req_end, last_d)
-                        if lo > hi:
+                        # Full-history feeds (e.g. Sina klc_kl.js) prove:
+                        # 1) sessions < first_d are pre-listing (no_trade),
+                        # 2) interior gaps in [first_d, last_d] are suspensions (no_trade),
+                        # 3) trailing sessions > last_d up to settled_end are confirmed
+                        #    delisted or settled suspensions (no_trade).
+                        hi = min(req_end, max(last_d, settled_end))
+                        if req_start > hi:
                             continue
                         present = traded_by_code.get(code, ())
                         run_start = run_end = None
                         for day in sessions:
-                            if day < lo:
+                            if day < req_start:
                                 continue
                             if day > hi:
                                 break
@@ -1334,7 +1352,7 @@ class Methods:
                 continue
             matches = [code for code in by_code if code.split('.')[-1] == item['code']]
             if not matches:
-                failures.append({'code': item['code'], 'error': 'security is not in the registered catalogue'})
+                # Out-of-scope or already-delisted security announcements from broad keyword search.
                 continue
             try:
                 if len(matches) != 1:
@@ -1395,17 +1413,42 @@ class Methods:
             manifest = self.data.manifest(source['dataset_id'])
             security = self.data.fact(self._fact_ref(Request('security', code, None, None, None)))
             task = Request(kind, code, manifest['inputs']['adjustments']['start'], request['end'], None)
-            evidence, fact = SinaFactors.collect(task, security, get=self._http.get,
-                                                  changes=self._changes(manifest))
-            raw.append(evidence)
-            records.append(fact)
+            try:
+                evidence, fact = SinaFactors.collect(task, security, get=self._http.get,
+                                                      changes=self._changes(manifest))
+                raw.append(evidence)
+                records.append(fact)
+            except ValueError as err:
+                # CDRs (e.g. sh.689009) return {"total":0,"data":[]} on Sina qfq/hfq; keep existing
+                # stored adjustment history intact instead of failing the whole market job.
+                if 'adjustment response count is incomplete' in str(err):
+                    existing = self.data.scan(TableQuery('fact_coverage', (
+                        Filter('kind', 'eq', 'adjust'), Filter('code', 'eq', code),
+                    ))).table.to_pylist()
+                    if existing:
+                        return {'records': [], 'raw': raw, 'scope': {'code': code}, 'failures': []}
+                raise
         elif kind == 'dividend':
             start, end = date.fromisoformat(request['start']), date.fromisoformat(request['end'])
             years = [str(year) for year in range(start.year, end.year + 1)]
-            evidence, facts, failures = DividendHistory.collect(code, years, end=request['end'],
-                                                                 get=self._http.get)
-            raw.append(evidence)
-            records.extend(facts[year] for year in years if year in facts)
+            if not request.get('refresh'):
+                # Historical dividend years strictly older than (end.year - 1) that are already stored
+                # are archived facts; re-scraping 20+ years from a secondary provider triggers false
+                # announce_date diffs without adding new dividends.
+                stored_years = {
+                    str(row['year'])
+                    for row in self.data.scan(TableQuery('fact_coverage', (
+                        Filter('kind', 'eq', 'dividend'), Filter('code', 'eq', code),
+                    ))).table.to_pylist()
+                    if row.get('year') is not None
+                }
+                cutoff = end.year - 1
+                years = [y for y in years if int(y) >= cutoff or y not in stored_years]
+            if years:
+                evidence, facts, failures = DividendHistory.collect(code, years, end=request['end'],
+                                                                     get=self._http.get)
+                raw.append(evidence)
+                records.extend(facts[year] for year in years if year in facts)
         else:
             raise ValueError('unknown market fact kind')
         if any(fact.get('code') != code or fact.get('kind') != kind for fact in records):
@@ -1518,7 +1561,8 @@ class Methods:
         except ValueError:
             return str(code)
 
-    def missing_days(self, source: Mapping, codes, *, start=None, end=None, fields=None, _exclude_table=None):
+    def missing_days(self, source: Mapping, codes, *, start=None, end=None, fields=None,
+                     _exclude_table=None, _suspended_table=None):
         """The sessions a daily source is known to lack, as one difference.
 
         ``(calendar x codes) - bars``, bounded by each security's listing
@@ -1570,8 +1614,11 @@ class Methods:
             reference = None
         stored = '' if reference is None else self._sql_name(reference[5:])
         if stored:
-            if not set(('code', 'date', *wanted)) <= self.data.definition(reference[5:]).columns.keys():
+            stored_cols = self.data.definition(reference[5:]).columns.keys()
+            if not set(('code', 'date', *wanted)) <= stored_cols:
                 raise DataError('invalid_query', 'daily coverage fields are not registered')
+        else:
+            stored_cols = set()
         scope = self._security_scope()
         # Sessions and bar dates are ISO text, so they order as text too. The
         # comparison stays textual on purpose: casting the stored column hides
@@ -1604,7 +1651,12 @@ class Methods:
             # presence of non-nullable price/status columns proves the bar was already collected.
             _nullable_factors = frozenset({'turn', 'pctChg', 'peTTM', 'pbMRQ', 'psTTM', 'pcfNcfTTM'})
             required_cols = [name for name in wanted if name not in _nullable_factors] or list(wanted)
-            lines += [f'    AND {self._sql_name(name)} IS NOT NULL' for name in required_cols]
+            non_null_expr = ' AND '.join(f'{self._sql_name(name)} IS NOT NULL' for name in required_cols)
+            if 'tradestatus' in stored_cols and source.get('data_type') == 'daily':
+                # Suspended bars (tradestatus = 0) legitimately carry NULL volume/amount.
+                lines.append(f'    AND ({self._sql_name("tradestatus")} = 0 OR ({non_null_expr}))')
+            else:
+                lines.append(f'    AND ({non_null_expr})')
             values += [list(symbols), last.isoformat()]
             if not resume:
                 lines.append('    AND date >= ?')
@@ -1619,6 +1671,9 @@ class Methods:
         if _exclude_table:
             lines.append(f'  AND NOT EXISTS (SELECT 1 FROM {self._sql_name(_exclude_table)} n '
                          'WHERE n.code = w.code AND w.session BETWEEN n.start AND n.end)')
+        if _suspended_table:
+            lines.append(f'  AND NOT EXISTS (SELECT 1 FROM {self._sql_name(_suspended_table)} sf '
+                         'WHERE sf.code = w.code AND sf.date = w.session AND sf.tradestatus = 0)')
         lines.append('ORDER BY 1, 2')
         with self.data.transaction(readonly=True):
             rows = self.data.scan(SQLQuery('\n'.join(lines), tuple(values))).table.to_pylist()
@@ -1635,13 +1690,23 @@ class Methods:
         with self.data.transaction(readonly=True):
             dataset = source.get('dataset_id', source['id'])
             bound_table = None
+            suspended_table = None
             if dataset:
                 try:
                     bound_table = self.data.source(dataset, 'no_trade')[5:]
                 except DataError as error:
                     if error.code != 'missing':
                         raise
-            missing = self.missing_days(source, codes, _exclude_table=bound_table, **interval)
+                if source.get('data_type') == 'daily':
+                    try:
+                        f_ref = self.data.source(f'{dataset}_factors', 'bars')
+                        if f_ref and 'tradestatus' in self.data.definition(f_ref[5:]).columns:
+                            suspended_table = f_ref[5:]
+                    except DataError as error:
+                        if error.code != 'missing':
+                            raise
+            missing = self.missing_days(source, codes, _exclude_table=bound_table,
+                                        _suspended_table=suspended_table, **interval)
             if not missing or not dataset:
                 return missing
             try:

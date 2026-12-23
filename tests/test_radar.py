@@ -698,7 +698,8 @@ class FedRadarTests(unittest.TestCase):
 
         radar = MacroRadar(None)
         def fetch(url, *, parser, **options):
-            series = parse_qs(urlsplit(url).query)['id'][0]
+            qs = parse_qs(urlsplit(url).query)
+            series = (qs.get('id') or qs.get('series_id'))[0]
             if series == 'WALCL':
                 raise TimeoutError('offline')
             return parser(f'observation_date,{series}\n2026-12-11,1\n')

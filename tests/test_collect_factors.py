@@ -149,6 +149,45 @@ class FactorStorageTests(unittest.TestCase):
                 provider.assert_called_once()
                 self.assertEqual(bus.scan(table).table, before)
 
+    def test_incomplete_adjust_response_retains_existing_fact_for_cdr(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            make_snapshot(root, symbols=('600003',))
+            with closing(build_data(root)) as bus:
+                methods = factors.Methods(bus)
+                with patch.object(
+                    factors.SinaFactors, 'collect',
+                    side_effect=ValueError('adjustment response count is incomplete'),
+                ):
+                    packet = methods.fetch(ADJUST_SOURCE, ADJUST_REQUEST)
+                self.assertEqual(packet['failures'], [])
+                self.assertEqual(packet['records'], [])
+                self.assertEqual(methods.publish(ADJUST_SOURCE, packet)['records'], 0)
+
+    def test_dividend_incremental_skips_archived_historical_years(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            make_snapshot(root, symbols=('600003',))
+            with closing(build_data(root)) as bus:
+                methods = factors.Methods(bus)
+                source = {'id': 'stock_dividend', 'method': 'market_facts',
+                          'data_type': 'market_facts', 'dataset_id': 'fixture',
+                          'params': {'kind': 'dividend'}}
+                seen_years = []
+                def fake_collect(code, years, *, end, get=None):
+                    seen_years.append(list(years))
+                    return ({'code': code}, {}, [])
+                with patch.object(factors.DividendHistory, 'collect', side_effect=fake_collect):
+                    # make_snapshot stores dividend year 2019; requesting 2019..2026 should skip 2019
+                    methods.fetch(source, {'codes': ['sh.600003'],
+                                           'start': '2019-01-01', 'end': '2026-12-23'})
+                    methods.fetch(source, {'codes': ['sh.600003'],
+                                           'start': '2019-01-01', 'end': '2026-12-23', 'refresh': True})
+                self.assertNotIn('2019', seen_years[0])
+                self.assertIn('2025', seen_years[0])
+                self.assertIn('2026', seen_years[0])
+                self.assertIn('2019', seen_years[1])
+
 
 class SinaFactorTests(unittest.TestCase):
     def setUp(self):

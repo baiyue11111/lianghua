@@ -69,3 +69,37 @@ class NoTradeTests(unittest.TestCase):
                     source, ['sh.600003'], start='2024-10-28', end='2024-11-12'), {})
             finally:
                 bus.close()
+
+    def test_sina_daily_records_delisted_tail_and_pre_listing_as_no_trade(self):
+        from unittest.mock import patch
+        from collect.methods import SinaDaily
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            make_snapshot(root, symbols=('600003',))
+            bus = build_data(root)
+            try:
+                bus.save_calendar('fixture', {
+                    'sessions': ['2024-10-28', '2024-10-29', '2024-10-30'],
+                    'coverage': [{'start': '2024-10-28', 'end': '2024-10-30'}],
+                })
+                source = {'id': 'daily', 'method': 'sina_daily', 'data_type': 'daily',
+                          'storage_id': 'fixture', 'dataset_id': 'fixture', 'calendar': 'calendar.json'}
+                # Security delisted in 2023 (last traded bar strictly before requested historical window).
+                decoded = [
+                    {'date': '2023-06-01T00:00:00.000Z', 'open': 1.0, 'high': 1.1, 'low': 0.9,
+                     'close': 1.0, 'volume': 100, 'amount': 100},
+                ]
+                methods = Methods(bus)
+                with patch.object(SinaDaily, 'decode', return_value=decoded), \
+                     patch.object(SinaDaily, 'get', return_value='raw'):
+                    packet = methods.fetch(source, {'codes': ['sh.600003'],
+                                                    'start': '2024-10-28', 'end': '2024-10-30'})
+                self.assertEqual(packet['records'], [])
+                self.assertEqual(packet['no_trade'],
+                                 [{'code': 'sh.600003', 'start': '2024-10-28', 'end': '2024-10-30'}])
+                methods.publish(source, packet)
+                self.assertEqual(methods.pending_days(
+                    source, ['sh.600003'], start='2024-10-28', end='2024-10-30'), {})
+            finally:
+                bus.close()

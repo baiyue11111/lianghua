@@ -1231,6 +1231,43 @@ class AutomaticMarketTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 Sources._validate({**valid, 'delay_seconds': bad})
 
+    def test_job_persistence_and_market_status_bound_large_failure_lists(self):
+        many = [{'code': f'sh.60{i:04d}', 'error': 'x' * 60} for i in range(500)]
+        self.collect._save({
+            'job_id': 'huge_fail', 'source_id': 'stock_dividend', 'market': 'TEST',
+            'status': 'finished', 'outcome': 'partial', 'records': 10,
+            'failures': many, 'error': 'e' * 5000,
+            'started_at': datetime.now().isoformat(), 'finished_at': datetime.now().isoformat(),
+        })
+        saved = self.collect.status('huge_fail')
+        self.assertEqual(len(saved['failures']), 200)
+        self.assertEqual(saved['failure_count'], 500)
+        self.assertLessEqual(len(saved['error']), 1000)
+        self.collect._state('collection_schedules', 'market:TEST', {
+            'kind': 'market', 'market': 'TEST', 'enabled': False,
+            'targets': {'prices': {'source_id': 'stock_dividend', 'last_job_id': 'huge_fail',
+                                   'last_job_ids': ['huge_fail'], 'last_outcome': 'partial'}},
+        })
+        status = self.collect._market_status('TEST')
+        self.assertEqual(len(status['job']['failures']), 50)
+        self.assertEqual(status['job']['failure_count'], 500)
+        self.assertLessEqual(len(status['job']['error']), 1000)
+
+    def test_console_zero_coverage_pending_is_ok_not_warn(self):
+        from types import SimpleNamespace
+        self.collect._state('collection_schedules', 'market:TEST', {
+            'kind': 'market', 'market': 'TEST', 'enabled': True,
+            'targets': {'prices': {'source_id': 'daily', 'last_outcome': 'succeeded',
+                                   'coverage_pending': 0}},
+        })
+        self.collect._thread = SimpleNamespace(is_alive=lambda: True)
+        try:
+            card = self.collect.console()[0]
+        finally:
+            self.collect._thread = None
+        self.assertEqual(card['level'], 'ok')
+        self.assertNotIn('待补日线', {f['label'] for f in card['facts']})
+
 
 if __name__ == '__main__':
     unittest.main()

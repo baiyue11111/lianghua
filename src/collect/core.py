@@ -111,17 +111,42 @@ _JOB_COLUMNS = {
 }
 _JOB_UPDATES = tuple(c for c in _JOB_COLUMNS if c != 'job_id')
 _MAX_CACHED_FINISHED_JOBS = 64
+_MAX_PERSISTED_FAILURES = 200
+_MAX_STATUS_FAILURES = 50
+_MAX_ERROR_CHARS = 1000
 
 
 def _opt_str(value):
     return None if value is None else str(value)
 
 
+def _summarize_errors(failures, limit=_MAX_STATUS_FAILURES, max_chars=_MAX_ERROR_CHARS):
+    if not failures:
+        return None
+    parts = [f"{item.get('code')}: {item.get('error')}" for item in failures[:limit]]
+    if len(failures) > limit:
+        parts.append(f'... (+{len(failures) - limit} more)')
+    text = '; '.join(parts)
+    return text if len(text) <= max_chars else text[:max_chars - 3] + '...'
+
+
+def _bound_job(job):
+    raw_failures = job.get('failures') if isinstance(job.get('failures'), list) else []
+    failure_count = max(len(raw_failures), int(job.get('failure_count') or 0))
+    stored = job
+    if len(raw_failures) > _MAX_PERSISTED_FAILURES:
+        stored = {**stored, 'failures': raw_failures[:_MAX_PERSISTED_FAILURES], 'failure_count': failure_count}
+    if isinstance(stored.get('error'), str) and len(stored['error']) > _MAX_ERROR_CHARS:
+        stored = {**stored, 'error': stored['error'][:_MAX_ERROR_CHARS - 3] + '...'}
+    return stored, failure_count
+
+
 def _job_row(job):
     req = job.get('request') if isinstance(job.get('request'), dict) else {}
+    stored, failure_count = _bound_job(job)
     return {
         'job_id': str(job['job_id']),
-        'settings': json.dumps(job, ensure_ascii=False, sort_keys=True,
+        'settings': json.dumps(stored, ensure_ascii=False, sort_keys=True,
                                separators=(',', ':'), allow_nan=False),
         'status': _opt_str(job.get('status')),
         'source_id': _opt_str(job.get('source_id')),
@@ -135,7 +160,7 @@ def _job_row(job):
         'requested_start': _opt_str(req.get('start')),
         'requested_end': _opt_str(req.get('end')),
         'records': int(job.get('records') or 0),
-        'failure_count': len(job.get('failures') or ()),
+        'failure_count': failure_count,
     }
 
 
@@ -298,7 +323,7 @@ class Collect:
         jobs = sorted(latest_jobs.values(), key=lambda job: job['order'], reverse=True)[:5]
         enabled = [plan for plan in plans if plan.get('enabled')]
         pending = [task['coverage_pending'] for plan in enabled for task in plan.get('targets', {}).values()
-                   if task.get('coverage_pending') is not None]
+                   if task.get('coverage_pending')]
         now = time.time()
         blocked = [(plan['market'], task['source_id'], reason)
                    for plan in enabled for target, task in plan['targets'].items()
@@ -390,8 +415,9 @@ class Collect:
                 'label': f'{market_name} · {name}' if market_name else name, 'detail': detail}
 
     def _save(self, job):
-        self.data.put_rows('collection_jobs', [_job_row(job)], keys=('job_id',), refresh=True)
-        self._jobs[job['job_id']] = job
+        bounded, _ = _bound_job(job)
+        self.data.put_rows('collection_jobs', [_job_row(bounded)], keys=('job_id',), refresh=True)
+        self._jobs[job['job_id']] = bounded
         if len(self._jobs) > _MAX_CACHED_FINISHED_JOBS * 2:
             finished_ids = [jid for jid, item in self._jobs.items() if item.get('status') == FINISHED]
             for stale_id in finished_ids[:-_MAX_CACHED_FINISHED_JOBS]:
@@ -403,7 +429,7 @@ class Collect:
         if status not in (RUNNING, WAITING, FINISHED):
             return
         at = job.get('finished_at') or job.get('started_at')
-        failures = len(job.get('failures', ()))
+        failures = max(len(job.get('failures', ())), int(job.get('failure_count') or 0))
         outcome = job.get('outcome')
         level = ('error' if outcome in ('failed', 'interrupted') else
                  'warn' if outcome in ('partial', 'cancelled') or failures else 'ok')
@@ -798,7 +824,7 @@ class Collect:
             if job['records'] and job['snapshot_id'] is None:
                 job['snapshot_id'] = self.methods.records(source, limit=0, include_audit=False)['snapshot_id']
             if job['failures']:
-                job['error'] = '; '.join(f"{item['code']}: {item['error']}" for item in job['failures'])
+                job['error'] = _summarize_errors(job['failures'])
                 self._transition(job, 'publish', phase='publish',
                                  outcome='partial' if job['records'] else 'failed')
             else:
@@ -1021,7 +1047,6 @@ class Collect:
             outcome = 'partial' if any(job.get('records', 0) for job in jobs) else 'failed'
         elif uncovered:
             outcome = 'partial'
-        errors = [f"{item['code']}: {item['error']}" for item in failures]
         coverage_note = (
             f'{uncovered} expected daily bars are still missing for '
             f'{len(uncovered_codes)} {"code" if len(uncovered_codes) == 1 else "codes"} '
@@ -1031,7 +1056,7 @@ class Collect:
                 'coverage_note': coverage_note,
                 'blocked_reason': next((job['blocked_reason'] for job in jobs if job.get('blocked_reason')), None),
                 'jobs': jobs, 'failures': failures,
-                'error': '; '.join(errors) or None}
+                'error': _summarize_errors(failures)}
 
     def _source(self, request):
         source_id = request.get("source_id")
@@ -1469,8 +1494,19 @@ class Collect:
             fields = ('job_id', 'source_id', 'status', 'outcome', 'phase', 'records',
                       'empty_codes', 'failures', 'started_at', 'finished_at', 'error',
                       'progress', 'blocked_reason')
-            job = ({key: saved.get(key) for key in fields} if saved is not None else None)
-            jobs = [{key: saved.get(key) for key in fields}
+            def _job_view(item):
+                view = {k: item.get(k) for k in fields}
+                fails = view.get('failures')
+                if isinstance(fails, list):
+                    count = max(len(fails), int(item.get('failure_count') or 0))
+                    if len(fails) > _MAX_STATUS_FAILURES or count != len(fails):
+                        view['failure_count'] = count
+                        view['failures'] = fails[:_MAX_STATUS_FAILURES]
+                if isinstance(view.get('error'), str) and len(view['error']) > _MAX_ERROR_CHARS:
+                    view['error'] = view['error'][:_MAX_ERROR_CHARS - 3] + '...'
+                return view
+            job = (_job_view(saved) if saved is not None else None)
+            jobs = [_job_view(saved)
                     for identity in plan.get('last_job_ids', [])
                     if (saved := self.status(identity)) is not None]
             now = time.time()

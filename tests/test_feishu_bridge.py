@@ -214,6 +214,10 @@ class FeishuBridgeTests(unittest.TestCase):
                 "key": "collection", "label": "行情采集", "level": "error", "summary": "部分完成",
                 "facts": [{"label": "异常原因", "value": "300114: security is not in the registered catalogue"}],
             }]}
+            research_err = {"modules": [{
+                "key": "research", "label": "策略研究 · 回测", "level": "error", "summary": "17 个策略 · 最近回测失败",
+                "facts": [{"label": "运行 ID", "value": "exp-001"}],
+            }]}
             real_err = {"modules": [{
                 "key": "collection", "label": "行情采集", "level": "error", "summary": "采集停止",
                 "facts": [{"label": "异常原因", "value": "调度器已停止"}],
@@ -224,6 +228,10 @@ class FeishuBridgeTests(unittest.TestCase):
                 with mock.patch.object(bridge.backend, "console_snapshot", return_value=noise_snap):
                     bridge.check_console_once()
                     self.assertEqual(m_send.call_count, 0)  # Catalog noise must NOT spam Feishu
+
+                with mock.patch.object(bridge.backend, "console_snapshot", return_value=research_err):
+                    bridge.check_console_once()
+                    self.assertEqual(m_send.call_count, 0)  # Interactive research backtest errors must NOT page Feishu
 
                 with mock.patch.object(bridge.backend, "console_snapshot", return_value=real_err):
                     bridge.check_console_once()

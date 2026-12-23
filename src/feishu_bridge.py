@@ -14,6 +14,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
+import http.client
 import json
 import logging
 import os
@@ -24,10 +25,9 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 import uuid
 from zoneinfo import ZoneInfo
-
-import requests
 
 from core.credentials import get_key
 
@@ -59,17 +59,36 @@ _IM_CMD_ALIASES = {
 
 
 # ---------------------------------------------------------------------------
-# 1. Persistent Local Protocol Client (HTTP Keep-Alive Pool)
+# 1. Local Protocol Client (stdlib http.client, zero collection-lib coupling)
 # ---------------------------------------------------------------------------
+def _post_json(url: str, payload: dict, *, headers: dict | None = None, timeout: float = 15.0) -> object:
+    parts = urlsplit(url)
+    conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    path = parts.path + (f"?{parts.query}" if parts.query else "")
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req_headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+    if headers:
+        req_headers.update(headers)
+    conn = conn_cls(parts.hostname, parts.port, timeout=timeout)
+    try:
+        conn.request("POST", path, body=body, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status >= 400:
+            raise RuntimeError(f"HTTP {resp.status}: {raw.decode('utf-8', 'replace')[:200]}")
+        return json.loads(raw.decode("utf-8"))
+    finally:
+        conn.close()
+
+
 class LianghuaClient:
     def __init__(self, base_url: str = _BACKEND_BASE):
         self.base_url = base_url.rstrip("/")
-        self._http = requests.Session()
 
     def call(self, operation: str, data: dict | None = None, *, timeout: float = 15.0) -> dict:
-        resp = self._http.post(
+        msgs = _post_json(
             f"{self.base_url}/api/protocol",
-            json={
+            {
                 "request_id": f"feishu-{uuid.uuid4().hex[:12]}",
                 "operation": operation,
                 "schema": f"urn:lianghua:ui:input:{operation}:v1",
@@ -77,8 +96,6 @@ class LianghuaClient:
             },
             timeout=timeout,
         )
-        resp.raise_for_status()
-        msgs = resp.json()
         if not msgs or msgs[0].get("kind") == "problem":
             detail = (msgs[0].get("data") or {}).get("detail") if msgs else "empty response"
             raise RuntimeError(f"{operation} failed: {detail}")
@@ -537,14 +554,12 @@ def build_alert_card(module_label: str, summary: str, detail: str) -> dict:
 # 4. Remote AI Dispatcher (Antigravity ConversationService -> Claude / Codex)
 # ---------------------------------------------------------------------------
 def _call_antigravity_ls(method: str, payload: dict, *, address: str, csrf_token: str, timeout: float = 20.0) -> dict:
-    resp = requests.post(
+    return _post_json(
         f"http://{address}/product.v1.ConversationService/{method}",
-        json=payload,
+        payload,
         headers={"Connect-Protocol-Version": "1", "x-antigravity-csrf-token": csrf_token},
         timeout=timeout,
     )
-    resp.raise_for_status()
-    return resp.json()
 
 
 def dispatch_to_ai(
@@ -708,7 +723,9 @@ class FeishuBridge:
         active, current, dirty = dict(self.state.get("active_alerts") or {}), {}, False
         for mod in snap.get("modules") or []:
             key = str(mod.get("key") or "")
-            if not key or key == "service" or mod.get("level") != "error":
+            # Interactive research/backtest runs report directly to their caller; only background
+            # production daemons (collection / data / radar) should page the operator on Feishu.
+            if not key or key in ("service", "research") or mod.get("level") != "error":
                 continue
             detail = "；".join(f"{f['label']}={f['value']}" for f in (mod.get("facts") or [])
                                if f.get("label") in ("异常原因", "阻塞") and f.get("value")) or str(mod.get("summary") or "未知异常")
