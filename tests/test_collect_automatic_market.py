@@ -1217,6 +1217,13 @@ class AutomaticMarketTests(unittest.TestCase):
         seed = json.loads((Path(__file__).resolve().parents[1] / 'data' / 'source' / 'registry' / 'sources.json').read_text())
         for item in seed.get('sources', []):
             Sources._validate(item)
+        by_id = {item['id']: item for item in seed.get('sources', [])}
+        self.assertEqual(by_id['daily_factors']['storage_id'], 'cn_a_factors')
+        self.assertNotEqual(by_id['daily_factors']['storage_id'], by_id['daily']['storage_id'])
+        self.assertEqual(by_id['daily_factors']['delay_seconds'], 10800)
+        for market in seed.get('markets', []):
+            if market.get('scope') in ('CN_A', 'CN_A_SH_SZ'):
+                self.assertIn('daily_baostock', market['collect']['default'])
         valid = {'id': 'idx_delayed', 'name': 'Delayed', 'method': 'daily',
                  'frequency': 'daily', 'defaults': {}, 'delay_seconds': 10800}
         Sources._validate(valid)

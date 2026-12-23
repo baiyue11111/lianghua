@@ -645,10 +645,7 @@ class Collect:
             handlers = getattr(self.methods, 'handlers', None) or {}
             handler = handlers.get(source.get('method'), DEFAULT_METHODS.get(source.get('method')))
             batch_fetch = bool(split and getattr(handler, 'supports_batch_fetch', False))
-            effective_size = (max(size, 500)
-                              if batch_fetch and missing is not None and codes
-                              and all(len(missing.get(c) or ()) == 1 for c in codes)
-                              else size)
+            effective_size = max(size, 500) if batch_fetch else size
             done = 0
             for batch in self._batches(codes, effective_size, request, missing, starts):
                 job['phase'] = 'fetch'
@@ -822,6 +819,12 @@ class Collect:
                                save_error=f'{type(store_error).__name__}: {store_error}')
         finally:
             try:
+                close_pool = getattr(locals().get('handler'), 'close_batch_pool', None)
+                if callable(close_pool):
+                    close_pool()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
                 if job.get('status') == FINISHED:
                     try:
                         self._save(job)
@@ -907,6 +910,9 @@ class Collect:
                             raise ValueError('security catalogue is missing a registered exchange')
                 if codes is None:
                     codes = sorted(catalogue)
+                    pattern = source.get('code_format')
+                    if pattern:
+                        codes = [c for c in codes if re.fullmatch(pattern, c)]
             if not codes and not market_scope:
                 if any(job.get('outcome') in ('failed', 'interrupted') for job in jobs):
                     continue
@@ -931,7 +937,7 @@ class Collect:
                             cursor = right + timedelta(days=1)
                     request['start'] = min(cursor, date.fromisoformat(end)).isoformat()
                 elif command != 'check' and not spec.get('poll_seconds') and (
-                    source.get('data_type') == 'daily' or source.get('method') == 'daily'
+                    source.get('data_type') in ('daily', 'daily_factors') or source.get('method') == 'daily'
                 ):
                     # Ask the store what is absent instead of inferring it from
                     # the last stored day. The difference knows about sessions
@@ -954,6 +960,12 @@ class Collect:
                 elif missing is not None:
                     absent = [day for days in missing.values() for day in days]
                     request['start'] = min(absent) if absent else end
+            elif (command == 'range' and not market_scope and not request.get('refresh')
+                  and (source.get('data_type') in ('daily', 'daily_factors') or source.get('method') == 'daily')):
+                probe = self.methods.prepare_request(source, request)
+                missing = self.methods.pending_days(source, request['codes'],
+                                                    start=request['start'], end=request['end'],
+                                                    fields=probe.get('fields'))
             if command == 'check':
                 if not codes:
                     plans.append({'data': kind, 'request': request,
@@ -1398,7 +1410,7 @@ class Collect:
         for name, target in plan['targets'].items():
             state = previous.get(name, {})
             for field in ('last_session', 'last_run_at', 'last_outcome', 'last_job_id', 'last_job_ids',
-                          'retry_at', 'retry_count', 'error', 'coverage_pending', 'blocked_reason'):
+                          'retry_at', 'retry_count', 'error', 'coverage_pending', 'coverage_note', 'blocked_reason'):
                 # A retry clock belongs to the process that set it. The jobs it
                 # was waiting on are declared interrupted on startup, so a new
                 # process inherits the watermark and not the waiting: otherwise
@@ -1469,11 +1481,13 @@ class Collect:
                 'blocked_reason': self._target_block(plan, name, now, running_tasks, busy) if plan.get('enabled') else None,
                 'error': (item.get('error') or '')[:200] or None}
                 for name, item in plan.get('targets', {}).items()]
+        coverage_note = next((item.get('coverage_note') for item in plan.get('targets', {}).values()
+                              if item.get('coverage_note')), None)
         return {'market': market['scope'], 'enabled': plan.get('enabled', False),
                 'running': running, 'scheduler_running': self._thread is not None and self._thread.is_alive(),
                 'next_run_at': plan.get('next_at'),
                 'last_run_at': plan.get('last_run_at'), 'last_outcome': plan.get('last_outcome'),
-                'schedule_error': plan.get('error'), 'scheduler_error': self._scheduler_error,
+                'schedule_error': plan.get('error') or coverage_note, 'scheduler_error': self._scheduler_error,
                 'job': job, 'jobs': jobs, 'targets': targets}
 
     def _renew_calendar(self, market, plan, now):
@@ -1575,7 +1589,9 @@ class Collect:
             jobs = result.get('jobs', [])
             ids = [job['job_id'] for job in jobs if job.get('job_id')]
             changes.update(last_outcome=outcome, error=result.get('error'), last_job_ids=ids,
-                           coverage_pending=result.get('coverage_pending'), blocked_reason=result.get('blocked_reason'))
+                           coverage_pending=result.get('coverage_pending'),
+                           coverage_note=result.get('coverage_note'),
+                           blocked_reason=result.get('blocked_reason'))
             if ids:
                 changes['last_job_id'] = ids[-1]
             if outcome != 'succeeded':

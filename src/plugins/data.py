@@ -429,18 +429,13 @@ def _table_evidence(data, reference: str) -> str:
     return data.evidence(reference)
 
 
-def _load_columnar_daily_bars(data, dataset_id, columns, symbols_norm, days):
-    """Load extra daily bar columns (e.g. isST, tradestatus) directly into (N, T) float64 arrays."""
+def _paint_daily_table(data, table_ref, cols, symbols_norm, days, matrices, *, sym_map, date_pa):
+    """Load requested numeric columns from one daily/sidecar table and paint finite values onto matrices."""
     import pyarrow as pa
     import pyarrow.compute as pc
     from protocol import normalize_security_id
 
-    manifest = data.manifest(dataset_id)
-    bars_ref = manifest["inputs"]["bars"]
-    definition = data.definition(bars_ref[5:])
-    missing = [col for col in columns if col not in definition.columns]
-    if missing:
-        raise ValueError(f"daily bar column is not available: {missing[0]}")
+    definition = data.definition(table_ref[5:])
     date_is_date = definition.columns["date"] == "DATE"
     start_val = days[0] if date_is_date else days[0].isoformat()
     end_val = days[-1] if date_is_date else days[-1].isoformat()
@@ -449,15 +444,12 @@ def _load_columnar_daily_bars(data, dataset_id, columns, symbols_norm, days):
     if len(aliases) <= 256:
         query_filters.insert(0, Filter("code", "in", aliases))
     table = data.table(
-        bars_ref,
-        columns=["code", "date", *columns],
+        table_ref,
+        columns=["code", "date", *cols],
         filters=tuple(query_filters),
     )
-    n_syms, n_days = len(symbols_norm), len(days)
-    matrices = {col: np.full((n_syms, n_days), np.nan, dtype=np.float64) for col in columns}
     if table.num_rows == 0:
-        return bars_ref, matrices
-    sym_map = {code: idx for idx, code in enumerate(symbols_norm)}
+        return
     code_dict = table.column("code").combine_chunks().dictionary_encode()
     mapped = np.full(len(code_dict.dictionary), -1, dtype=np.int32)
     for idx, raw_code in enumerate(code_dict.dictionary.to_pylist()):
@@ -466,7 +458,6 @@ def _load_columnar_daily_bars(data, dataset_id, columns, symbols_norm, days):
             if row_i is not None:
                 mapped[idx] = row_i
     row_idx = mapped[code_dict.indices.fill_null(0).to_numpy(zero_copy_only=False)]
-    date_pa = pa.array([d.isoformat() for d in days], type=pa.string())
     date_col = table.column("date").combine_chunks()
     if not pa.types.is_string(date_col.type):
         date_col = pc.cast(date_col, pa.string())
@@ -474,19 +465,65 @@ def _load_columnar_daily_bars(data, dataset_id, columns, symbols_norm, days):
     col_valid = ~col_idx_pa.is_null().to_numpy(zero_copy_only=False)
     col_idx = col_idx_pa.fill_null(0).to_numpy(zero_copy_only=False)
     keep = (row_idx >= 0) & col_valid
-    if keep.any():
-        ri, ci = row_idx[keep], col_idx[keep]
-        for col in columns:
-            arr_col = table.column(col).combine_chunks()
-            if pa.types.is_null(arr_col.type):
-                continue
-            null_mask = arr_col.is_null().to_numpy(zero_copy_only=False)
-            f64 = arr_col if pa.types.is_float64(arr_col.type) else pc.cast(arr_col, pa.float64())
-            vals = f64.to_numpy(zero_copy_only=False)
-            if null_mask.any():
-                vals = np.where(null_mask, np.nan, vals)
-            matrices[col][ri, ci] = vals[keep]
-    return bars_ref, matrices
+    if not keep.any():
+        return
+    ri, ci = row_idx[keep], col_idx[keep]
+    for col in cols:
+        arr_col = table.column(col).combine_chunks()
+        if pa.types.is_null(arr_col.type):
+            continue
+        null_mask = arr_col.is_null().to_numpy(zero_copy_only=False)
+        f64 = arr_col if pa.types.is_float64(arr_col.type) else pc.cast(arr_col, pa.float64())
+        vals = f64.to_numpy(zero_copy_only=False)
+        if null_mask.any():
+            vals = np.where(null_mask, np.nan, vals)
+        kept = vals[keep]
+        finite = np.isfinite(kept)
+        if finite.any():
+            matrices[col][ri[finite], ci[finite]] = kept[finite]
+
+
+def _load_columnar_daily_bars(data, dataset_id, columns, symbols_norm, days):
+    """Load extra daily bar columns (e.g. isST, tradestatus) directly into (N, T) float64 arrays.
+
+    Overlays vertically partitioned ``<dataset>_factors`` sidecar columns onto the primary
+    daily ``bars`` table without rewriting historical OHLCV parquet files.
+    """
+    import pyarrow as pa
+    from protocol import DataError
+
+    manifest = data.manifest(dataset_id)
+    bars_ref = manifest["inputs"]["bars"]
+    bars_def = data.definition(bars_ref[5:])
+    factors_ref = None
+    factors_def = None
+    try:
+        factors_ref = data.source(f"{dataset_id}_factors", "bars")
+        if factors_ref and factors_ref != bars_ref:
+            factors_def = data.definition(factors_ref[5:])
+        else:
+            factors_ref = None
+    except (DataError, KeyError, AttributeError):
+        factors_ref = None
+    available = set(bars_def.columns) | (set(factors_def.columns) if factors_def is not None else set())
+    missing = [col for col in columns if col not in available]
+    if missing:
+        raise ValueError(f"daily bar column is not available: {missing[0]}")
+    n_syms, n_days = len(symbols_norm), len(days)
+    matrices = {col: np.full((n_syms, n_days), np.nan, dtype=np.float64) for col in columns}
+    sym_map = {code: idx for idx, code in enumerate(symbols_norm)}
+    date_pa = pa.array([d.isoformat() for d in days], type=pa.string())
+    used_refs = []
+    bars_cols = [col for col in columns if col in bars_def.columns]
+    if bars_cols:
+        _paint_daily_table(data, bars_ref, bars_cols, symbols_norm, days, matrices, sym_map=sym_map, date_pa=date_pa)
+        used_refs.append(bars_ref)
+    if factors_ref is not None and factors_def is not None:
+        factor_cols = [col for col in columns if col in factors_def.columns]
+        if factor_cols:
+            _paint_daily_table(data, factors_ref, factor_cols, symbols_norm, days, matrices, sym_map=sym_map, date_pa=date_pa)
+            used_refs.append(factors_ref)
+    return tuple(used_refs), matrices
 
 
 def _prepare_market(data, query, dataset):
@@ -563,9 +600,10 @@ def _prepare_market(data, query, dataset):
             extra_mats = {}
             if missing_cols:
                 try:
-                    bars_ref, extra_mats = _load_columnar_daily_bars(
+                    bar_refs, extra_mats = _load_columnar_daily_bars(
                         data, query.dataset, missing_cols, active_norm, days)
-                    source_hashes[bars_ref] = _table_evidence(data, bars_ref)
+                    for ref in bar_refs:
+                        source_hashes[ref] = _table_evidence(data, ref)
                 except (KeyError, TypeError, ValueError) as error:
                     raise DataError("market_data_missing", str(error)) from error
             active_rows = None
@@ -599,9 +637,10 @@ def _prepare_market(data, query, dataset):
             extra_mats = {}
             if missing_cols:
                 try:
-                    bars_ref, extra_mats = _load_columnar_daily_bars(
+                    bar_refs, extra_mats = _load_columnar_daily_bars(
                         data, query.dataset, missing_cols, norm_symbols, days)
-                    source_hashes[bars_ref] = _table_evidence(data, bars_ref)
+                    for ref in bar_refs:
+                        source_hashes[ref] = _table_evidence(data, ref)
                 except (KeyError, TypeError, ValueError):
                     extra_mats = {}
             norm_pos = {c: i for i, c in enumerate(norm_symbols)}

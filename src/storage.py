@@ -362,9 +362,14 @@ class DataStore:
         if not paths:
             empty = ', '.join(f'CAST(NULL AS {t}) AS {quote(c)}' for c, t in pairs)
             return f'SELECT {empty} WHERE FALSE'
-        projection = ', '.join(f'CAST({quote(c)} AS {t}) AS {quote(c)}' for c, t in pairs)
-        return (f'SELECT {projection} FROM read_parquet([{", ".join(map(literal, paths))}],'
-                ' union_by_name=true)')
+        file_list = ', '.join(map(literal, paths))
+        present = {col[0] for col in self._connection.execute(
+            f'SELECT * FROM read_parquet([{file_list}], union_by_name=true) LIMIT 0').description}
+        projection = ', '.join(
+            f'CAST({quote(c)} AS {t}) AS {quote(c)}' if c in present else f'CAST(NULL AS {t}) AS {quote(c)}'
+            for c, t in pairs
+        )
+        return f'SELECT {projection} FROM read_parquet([{file_list}], union_by_name=true)'
 
     def _render(self, name, columns):
         self._connection.execute(f'CREATE OR REPLACE VIEW lake.main.{quote(name)} AS '

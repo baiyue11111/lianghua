@@ -2634,24 +2634,36 @@ class CommandPort:
         if not symbols:
             return flagged
         wanted = {normalize_security_id(s) for s in symbols}
-        # 1. Check bars.isST on signal day when column exists.
+        # 1. Check sidecar <dataset>_factors and bars.isST on signal day when column exists.
+        st_refs: list[str] = []
         try:
-            bars_ref = self._data.manifest(dataset)["inputs"]["bars"]
-            table_name = bars_ref[5:]
-            definition = self._data.definition(table_name)
-            if "isST" in definition.columns:
-                day_param = date.fromisoformat(day) if definition.columns.get("date") == "DATE" else day
-                aliases = sorted({a for s in wanted for a in (s, s.split(".")[-1])})
-                rows = self._data.table(
-                    bars_ref,
-                    filters=(Filter("date", "eq", day_param), Filter("code", "in", aliases)),
-                    columns=("code", "isST"),
-                ).to_pylist()
-                for row in rows:
-                    if row.get("isST") is not None and float(row["isST"]) == 1.0:
-                        flagged.add(normalize_security_id(str(row["code"])))
+            f_ref = self._data.source(f"{dataset}_factors", "bars")
+            if f_ref:
+                st_refs.append(f_ref)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            b_ref = self._data.manifest(dataset)["inputs"]["bars"]
+            if b_ref and b_ref not in st_refs:
+                st_refs.append(b_ref)
+        except Exception:  # noqa: BLE001
+            pass
+        aliases = sorted({a for s in wanted for a in (s, s.split(".")[-1])})
+        for table_ref in st_refs:
+            try:
+                definition = self._data.definition(table_ref[5:])
+                if "isST" in definition.columns:
+                    day_param = date.fromisoformat(day) if definition.columns.get("date") == "DATE" else day
+                    rows = self._data.table(
+                        table_ref,
+                        filters=(Filter("date", "eq", day_param), Filter("code", "in", aliases)),
+                        columns=("code", "isST"),
+                    ).to_pylist()
+                    for row in rows:
+                        if row.get("isST") is not None and float(row["isST"]) == 1.0:
+                            flagged.add(normalize_security_id(str(row["code"])))
+            except Exception:  # noqa: BLE001
+                pass
         # 2. Check security_catalogue code_name when bound.
         try:
             cat_ref = self._data.source("security_catalogue", "records")

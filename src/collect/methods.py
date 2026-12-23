@@ -1061,7 +1061,7 @@ class Methods:
             raise DataError('invalid_identity', 'source identity is required')
         return identity
 
-    def _source_table(self, identity, kind, rows=(), keys=(), types=None, updates=None):
+    def _source_table(self, identity, kind, rows=(), keys=(), types=None, updates=None, *, storage=None):
         """Resolve a named source binding, creating its typed table on first write."""
         try:
             reference = self.data.source(identity, kind)
@@ -1073,7 +1073,7 @@ class Methods:
             columns = set().union(*(row.keys() for row in rows))
             policy = tuple(sorted(columns - set(keys))) if updates is None else tuple(updates)
             with self.data.transaction():
-                self.data.put_rows(name, rows, keys=keys, updates=policy, types=types)
+                self.data.put_rows(name, rows, keys=keys, updates=policy, types=types, storage=storage)
                 reference = 'lake:' + name
                 self.data.bind(identity, kind, reference)
         return reference
@@ -1600,7 +1600,11 @@ class Methods:
                       f'  SELECT code, date AS session FROM {stored}',
                       '  WHERE code IN (SELECT UNNEST(CAST(? AS VARCHAR[])))',
                       '    AND date <= ?']
-            lines += [f'    AND {self._sql_name(name)} IS NOT NULL' for name in wanted]
+            # Valuation and turnover columns are legitimately NULL on suspended or pre-revenue sessions;
+            # presence of non-nullable price/status columns proves the bar was already collected.
+            _nullable_factors = frozenset({'turn', 'pctChg', 'peTTM', 'pbMRQ', 'psTTM', 'pcfNcfTTM'})
+            required_cols = [name for name in wanted if name not in _nullable_factors] or list(wanted)
+            lines += [f'    AND {self._sql_name(name)} IS NOT NULL' for name in required_cols]
             values += [list(symbols), last.isoformat()]
             if not resume:
                 lines.append('    AND date >= ?')
@@ -2230,10 +2234,17 @@ class Methods:
                 raise
             # Only the first write has to name the columns; every later write
             # reads the registered definition instead of repeating it.
-            declared = {'code': 'VARCHAR', 'date': 'VARCHAR',
-                        'open': 'DOUBLE', 'high': 'DOUBLE', 'low': 'DOUBLE', 'close': 'DOUBLE',
-                        'volume': 'DOUBLE', 'amount': 'DOUBLE', 'price_basis': 'VARCHAR'}
-        reference = self._source_table(identity, 'bars', incoming, ('code', 'date'), declared, updates=())
+            present = {key for row in incoming for key in row}
+            if present & {'open', 'high', 'low', 'close', 'volume', 'amount'}:
+                declared = {'code': 'VARCHAR', 'date': 'VARCHAR',
+                            'open': 'DOUBLE', 'high': 'DOUBLE', 'low': 'DOUBLE', 'close': 'DOUBLE',
+                            'volume': 'DOUBLE', 'amount': 'DOUBLE', 'price_basis': 'VARCHAR'}
+            else:
+                known_factors = {'tradestatus', 'isST', 'turn', 'pctChg', 'peTTM', 'pbMRQ', 'psTTM', 'pcfNcfTTM'}
+                factor_cols = sorted((present - {'code', 'date'}) | (known_factors if present & known_factors else set()))
+                declared = {'code': 'VARCHAR', 'date': 'VARCHAR',
+                            **{col: 'DOUBLE' for col in factor_cols}}
+        reference = self._source_table(identity, 'bars', incoming, ('code', 'date'), declared, updates=(), storage='parquet')
         name = reference[5:]
         refresh = packet.get('request', {}).get('refresh') is True
         if refresh and not self.data.definition(name).updates:
@@ -3040,8 +3051,82 @@ class EastmoneyFundamentals:
             raise CollectionError(str(error), raw) from error
 
 
+_BS_WORKER_LOGGED_IN = False
+
+
+def _bs_worker_fini() -> None:
+    global _BS_WORKER_LOGGED_IN
+    if not _BS_WORKER_LOGGED_IN:
+        return
+    try:
+        import baostock as bs
+        with redirect_stdout(StringIO()):
+            bs.logout()
+    except Exception:  # noqa: BLE001
+        pass
+    _BS_WORKER_LOGGED_IN = False
+
+
+def _bs_worker_init() -> None:
+    global _BS_WORKER_LOGGED_IN
+    import atexit
+    import baostock as bs
+    with redirect_stdout(StringIO()):
+        lg = bs.login()
+    if str(getattr(lg, "error_code", "")) != "0":
+        raise RuntimeError(f"baostock worker login failed: {getattr(lg, 'error_msg', '')}")
+    _BS_WORKER_LOGGED_IN = True
+    atexit.register(_bs_worker_fini)
+
+
+def _bs_worker_fetch(task):
+    """Fetch one BaoStock security inside a dedicated worker process with a persistent TCP session."""
+    global _BS_WORKER_LOGGED_IN
+    import baostock as bs
+    code, fields, start, end, frequency, adjustment, interval, retries, retry_delay = task
+    transient = {'10001001', '10002001', '10002002', '10002003', '10002004', '10002005', '10002006', '10002007', '10002008'}
+    last_err = None
+    for attempt in range(retries + 1):
+        if interval > 0:
+            time.sleep(interval)
+        try:
+            response = bs.query_history_k_data_plus(
+                code, fields, start_date=start, end_date=end,
+                frequency=frequency, adjustflag=adjustment,
+            )
+            err_code = str(getattr(response, "error_code", ""))
+            if err_code == "0":
+                rows = []
+                while response.next():
+                    rows.append(response.get_row_data())
+                return code, "0", "", list(response.fields), rows
+            last_err = f"{err_code} {getattr(response, 'error_msg', '')}".strip()
+            if err_code not in transient or attempt == retries:
+                return code, err_code, getattr(response, "error_msg", ""), [], []
+            if err_code == "10001001":
+                with redirect_stdout(StringIO()):
+                    bs.login()
+                _BS_WORKER_LOGGED_IN = True
+        except OSError as error:
+            last_err = str(error)
+            if attempt == retries:
+                return code, "OSError", last_err, [], []
+            try:
+                with redirect_stdout(StringIO()):
+                    bs.login()
+                _BS_WORKER_LOGGED_IN = True
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(min(retry_delay, 5.0) * (2 ** attempt))
+    return code, "ERR", last_err or "baostock worker failed", [], []
+
+
 class BaostockDaily:
+    supports_batch_fetch = True
     _last_request = None
+    _pool = None
+    _pool_workers = 0
+    _calendar_cache: dict = {}
     _numeric_fields = frozenset({
         "open", "high", "low", "close", "volume", "amount", "turn",
         "pctChg", "tradestatus", "isST", "peTTM", "pbMRQ", "psTTM",
@@ -3057,11 +3142,33 @@ class BaostockDaily:
         self.interval = params.get('interval', 1)
         self.retry_delay = params.get('retry_delay', 30)
         self.retries = params.get('retries', 2)
+        self.workers = params.get('workers', 6)
         for value in (self.interval, self.retry_delay):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError('BaoStock request intervals must be positive seconds')
         if type(self.retries) is not int or not 0 <= self.retries <= 5:
             raise ValueError('BaoStock retries must be an integer from 0 to 5')
+        if type(self.workers) is not int or not 1 <= self.workers <= 8:
+            raise ValueError('BaoStock workers must be an integer from 1 to 8')
+
+    @classmethod
+    def _get_pool(cls, workers: int):
+        from concurrent.futures import ProcessPoolExecutor
+        if cls._pool is not None and cls._pool_workers == workers:
+            return cls._pool
+        cls.close_batch_pool()
+        cls._pool = ProcessPoolExecutor(max_workers=workers, initializer=_bs_worker_init)
+        cls._pool_workers = workers
+        return cls._pool
+
+    @classmethod
+    def close_batch_pool(cls) -> None:
+        pool = cls._pool
+        cls._pool = None
+        cls._pool_workers = 0
+        cls._calendar_cache.clear()
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
 
     def _call(self, query, *args, **kwargs):
         for attempt in range(self.retries + 1):
@@ -3198,87 +3305,135 @@ class BaostockDaily:
         }, "response": {"fields": fields, "rows": rows,
                          "error_code": str(response.error_code)}}
 
+    def _parse_code_rows(self, code, request, fields_str, resp_fields, rows, raw, records):
+        if list(resp_fields) != fields_str.split(","):
+            raise ValueError("daily field contract changed")
+        raw.append({"provider": "baostock", "request": {**request, "code": code,
+                    "fields": fields_str, "adjustflag": request.get("adjustment", "3")},
+                    "response": {"fields": list(resp_fields), "rows": rows,
+                                 "error_code": "0"}})
+        page_idx = len(raw) - 1
+        for row in rows:
+            if len(row) != len(resp_fields):
+                raise ValueError("daily row length mismatch")
+            item = dict(zip(resp_fields, row))
+            if item["code"] != code or not request["start"] <= item["date"] <= request["end"]:
+                raise ValueError("daily request/response mismatch")
+            if item.get('tradestatus') == '0':
+                for name in ('volume', 'amount'):
+                    if name in item and (item[name] is None or not str(item[name]).strip()):
+                        item[name] = 0.0
+            for name in self._numeric_fields & item.keys():
+                raw_value = item[name]
+                if raw_value is None or (
+                    isinstance(raw_value, str) and not raw_value.strip()
+                ):
+                    if name in self._required_daily_fields:
+                        raise ValueError(f"required daily field is empty: {name} ({code} {item['date']}, volume={item.get('volume')}, tradestatus={item.get('tradestatus')})")
+                    item[name] = None
+                    continue
+                try:
+                    value = float(raw_value)
+                except (TypeError, ValueError) as error:
+                    raise ValueError(f"daily field is invalid: {name}") from error
+                if not math.isfinite(value):
+                    raise ValueError(f"daily field is invalid: {name}")
+                item[name] = value
+            item["raw_page"] = page_idx
+            records.append(item)
+
     def collect(self, request):
         import baostock as bs
         codes, frequency, adjustment, names = self._validate_request(request)
+        non_bj = [c for c in codes if c.split('.')[0] != 'bj']
+        use_pool = (
+            len(non_bj) >= 8
+            and self.workers > 1
+            and getattr(bs.login, '__module__', '').startswith('baostock')
+            and type(self._call).__name__ == 'method'
+            and type(BaostockDaily._call).__name__ == 'function'
+        )
+        failures = []
         with _BAOSTOCK_LOCK:
-            baostock_login(bs, lambda: self._call(bs.login))
             records, raw = [], []
+            calendar = {"sessions": [], "coverage": []}
+            cal_key = (request["start"], request.get("calendar_end") or (date.fromisoformat(request['end']) + timedelta(days=31)).isoformat(), request["end"]) if frequency == "d" else None
+            cached_cal = self._calendar_cache.get(cal_key) if (use_pool and cal_key is not None) else None
+            logged_in = False
             try:
-                calendar = {"sessions": [], "coverage": []}
                 if frequency == "d":
-                    calendar_end = request.get("calendar_end") or (date.fromisoformat(request['end']) + timedelta(days=31)).isoformat()
-                    all_sessions, calendar_raw = self.trade_calendar(
-                        bs, request["start"], calendar_end,
-                        call=lambda **kw: self._call(bs.query_trade_dates, **kw),
-                        must_cover=request["end"])
-                    # Coverage records what the provider actually answered, not
-                    # the lookahead that was asked for: the difference is the
-                    # unpublished tail, and claiming it would be a lie the
-                    # next coverage check would believe.
-                    calendar = {"sessions": [day.isoformat() for day in all_sessions],
-                                "coverage": [{"start": request["start"],
-                                              "end": (calendar_raw.get("coverage") or {}).get("end", calendar_end)}]}
-                    raw.append(calendar_raw)
-                for code in codes:
-                    if code.split('.')[0] == 'bj':
-                        packet = EastmoneyDaily(self.config).collect({**request,'codes':[code]})
-                        offset = len(raw)
-                        records.extend({**row,'raw_page':row['raw_page']+offset} for row in packet['records'])
-                        raw.extend(packet['raw'])
-                        continue
-                    fields = ",".join(names)
-                    response = self._call(bs.query_history_k_data_plus,
-                        code, fields, start_date=request["start"], end_date=request["end"],
-                        frequency=frequency, adjustflag=adjustment)
-                    if response.error_code != "0":
-                        raise RuntimeError(response.error_msg)
-                    rows = []
-                    while response.next():
-                        rows.append(response.get_row_data())
-                    if response.fields != fields.split(","):
-                        raise ValueError("daily field contract changed")
-                    raw.append({"provider": "baostock", "request": {**request, "code": code,
-                                "fields": fields, "adjustflag": adjustment},
-                                "response": {"fields": response.fields, "rows": rows,
-                                             "error_code": response.error_code}})
-                    for row in rows:
-                        if len(row) != len(response.fields):
-                            raise ValueError("daily row length mismatch")
-                        item = dict(zip(response.fields, row))
-                        if item["code"] != code or not request["start"] <= item["date"] <= request["end"]:
-                            raise ValueError("daily request/response mismatch")
-                        if item.get('tradestatus') == '0':
-                            for name in ('volume','amount'):
-                                if name in item and (item[name] is None or not str(item[name]).strip()):
-                                    item[name] = 0.0
-                        for name in self._numeric_fields & item.keys():
-                            raw_value = item[name]
-                            if raw_value is None or (
-                                isinstance(raw_value, str) and not raw_value.strip()
-                            ):
-                                if name in self._required_daily_fields:
-                                    raise ValueError(f"required daily field is empty: {name} ({code} {item['date']}, volume={item.get('volume')}, tradestatus={item.get('tradestatus')})")
-                                item[name] = None
-                                continue
-                            try:
-                                value = float(raw_value)
-                            except (TypeError, ValueError) as error:
-                                raise ValueError(f"daily field is invalid: {name}") from error
-                            if not math.isfinite(value):
-                                raise ValueError(f"daily field is invalid: {name}")
-                            item[name] = value
-                        item["raw_page"] = len(raw) - 1
-                        records.append(item)
+                    if cached_cal is not None:
+                        calendar, calendar_raw = cached_cal
+                        raw.append(calendar_raw)
+                    else:
+                        baostock_login(bs, lambda: self._call(bs.login))
+                        logged_in = True
+                        calendar_end = cal_key[1]
+                        all_sessions, calendar_raw = self.trade_calendar(
+                            bs, request["start"], calendar_end,
+                            call=lambda **kw: self._call(bs.query_trade_dates, **kw),
+                            must_cover=request["end"])
+                        calendar = {"sessions": [day.isoformat() for day in all_sessions],
+                                    "coverage": [{"start": request["start"],
+                                                  "end": (calendar_raw.get("coverage") or {}).get("end", calendar_end)}]}
+                        raw.append(calendar_raw)
+                        if use_pool:
+                            self._calendar_cache[cal_key] = (calendar, calendar_raw)
+                fields = ",".join(names)
+                if use_pool:
+                    if logged_in:
+                        baostock_logout(bs)
+                        logged_in = False
+                    pool = self._get_pool(min(self.workers, len(non_bj)))
+                    tasks = [
+                        (code, fields, request["start"], request["end"], frequency,
+                         adjustment, self.interval, self.retries, self.retry_delay)
+                        for code in non_bj
+                    ]
+                    for code, err_code, err_msg, resp_fields, rows in pool.map(_bs_worker_fetch, tasks):
+                        if err_code != "0":
+                            failures.append({"code": code, "error": f"{err_code}: {err_msg}"})
+                            continue
+                        try:
+                            self._parse_code_rows(code, request, fields, resp_fields, rows, raw, records)
+                        except Exception as error:
+                            failures.append({"code": code, "error": f"{type(error).__name__}: {error}"})
+                    for code in codes:
+                        if code.split('.')[0] == 'bj':
+                            packet = EastmoneyDaily(self.config).collect({**request, 'codes': [code]})
+                            offset = len(raw)
+                            records.extend({**row, 'raw_page': row['raw_page'] + offset} for row in packet['records'])
+                            raw.extend(packet['raw'])
+                else:
+                    if not logged_in:
+                        baostock_login(bs, lambda: self._call(bs.login))
+                        logged_in = True
+                    for code in codes:
+                        if code.split('.')[0] == 'bj':
+                            packet = EastmoneyDaily(self.config).collect({**request, 'codes': [code]})
+                            offset = len(raw)
+                            records.extend({**row, 'raw_page': row['raw_page'] + offset} for row in packet['records'])
+                            raw.extend(packet['raw'])
+                            continue
+                        response = self._call(bs.query_history_k_data_plus,
+                            code, fields, start_date=request["start"], end_date=request["end"],
+                            frequency=frequency, adjustflag=adjustment)
+                        if response.error_code != "0":
+                            raise RuntimeError(response.error_msg)
+                        rows = []
+                        while response.next():
+                            rows.append(response.get_row_data())
+                        self._parse_code_rows(code, request, fields, response.fields, rows, raw, records)
             except CollectionError as error:
                 raise CollectionError(str(error), [*raw, *error.evidence]) from error
             except Exception as error:
                 raise CollectionError(str(error), raw) from error
             finally:
-                baostock_logout(bs)
+                if logged_in:
+                    baostock_logout(bs)
         if len({(row["code"], row["date"], row.get("time")) for row in records}) != len(records):
             raise ValueError("duplicate bar keys")
-        return {"records": records, "raw": raw,
+        return {"records": records, "raw": raw, "failures": failures,
                 "data_as_of": max((row["date"] for row in records), default=None),
                 "frequency": frequency, "adjustment": adjustment,
                 "fields": list(names),

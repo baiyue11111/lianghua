@@ -200,6 +200,20 @@ class MissingDaysTests(unittest.TestCase):
         self.assertFalse(coverage['complete'])
         self.assertEqual(coverage['sessions'], tuple(SESSIONS))
 
+    def test_missing_days_ignores_nullable_valuation_fields_when_status_is_present(self):
+        # Suspended / pre-revenue sessions legitimately have NULL turn/peTTM while tradestatus & isST are present.
+        self.data.put_rows('fx_factors', [
+            {'code': 'sh.600000', 'date': '2025-01-02', 'tradestatus': 0.0, 'isST': 0.0, 'turn': None, 'peTTM': None},
+        ], keys=('code', 'date'), types={'tradestatus': 'DOUBLE', 'isST': 'DOUBLE', 'turn': 'DOUBLE', 'peTTM': 'DOUBLE'})
+        self.data.bind('fx_factors', 'bars', 'lake:fx_factors')
+        factor_source = {
+            'id': 'daily_factors', 'storage_id': 'fx_factors', 'dataset_id': 'fx',
+            'data_type': 'daily_factors', 'method': 'daily',
+            'fields': ['tradestatus', 'isST', 'turn', 'peTTM'],
+        }
+        missing = self.methods.missing_days(factor_source, ['sh.600000'], start='2025-01-02', end='2025-01-03')
+        self.assertEqual(missing, {'sh.600000': ['2025-01-03']})
+
 
 class LatestRequestTests(unittest.TestCase):
     """What ``latest`` asks the provider for, given a difference set."""
