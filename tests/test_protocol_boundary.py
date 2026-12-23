@@ -283,6 +283,7 @@ class ProtocolBoundaryTests(unittest.TestCase):
             "radar.intraday", "radar.daily", "radar.vix", "radar.board",
             "cli.backtest", "cli.predict", "service.info", "paper.report", "paper.advance",
             "paper.selection", "paper.select", "paper.reconcile",
+            "settings.credentials", "settings.credentials.save",
             "collection.describe", "collection.inspect", "collection.run", "research.runs", "research.run", "research.validation", "research.benchmarks",
             "research.benchmark", "data.research_inputs", "collection.sources", "collection.sync",
             "collection.schedule", "collection.job", "collection.snapshot",

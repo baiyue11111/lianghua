@@ -58,10 +58,10 @@ const defs:Record<string,{input:object;mode?:'write';changes?:Operation['changes
  'data.check':{input:object()},'collection.repair':{input:object({id:text}),mode:'write'},'collection.repair_job':{input:object()},
  'cli.backtest':{input:object({config:text}),mode:'write'},
  'cli.predict':{input:object({config:text,account:text})},
- 'paper.report':{input:object()},
+ 'paper.report':{input:object({ledger_id:text},[])},
  // One replay exceeds the transport budget, so the day is advanced as a job
  // and the page polls paper.report: a slow replay never decides a day.
- 'paper.advance':{input:object({config:text,end:text},['config']),mode:'write'},
+ 'paper.advance':{input:object({config:text,end:text,ledger_id:text},['config']),mode:'write'},
  'paper.selection':{input:object()},
  'paper.select':{mode:'write',input:{oneOf:[
    object({action:{enum:['switch','rollback','reset']},archive_id:text,reason:text,
@@ -71,8 +71,15 @@ const defs:Record<string,{input:object;mode?:'write';changes?:Operation['changes
      weight_method:{enum:['dynamic_ridge','rolling_ic','equal']},
      ridge_halflife:{type:'integer',minimum:10,maximum:1000},positions:{type:'integer',minimum:5,maximum:200}},
      ['action','factors','weight_method','ridge_halflife','positions']),
+   object({action:{const:'promote_confirm'},arena_id:text,reason:text},['action']),
+   object({action:{const:'promote_dismiss'},reason:text},['action']),
+   object({action:{const:'cashflow'},amount:{type:'number'},at:text,note:text},['action','amount']),
+   object({action:{const:'arena_toggle'},arena_id:text,status:{enum:['active','paused']},reason:text},['action','arena_id','status']),
+   object({action:{const:'arena_enroll'},config:text,arena_id:text,label:text,reason:text},['action','config']),
  ]}},
  'paper.reconcile':{input:object({dry_run:boolean,allocator:text,max_pillars:{type:'integer',minimum:1,maximum:10}},[]),mode:'write'},
+ 'settings.credentials':{input:object()},
+ 'settings.credentials.save':{input:object({id:text,value:{type:['string','null']}},['id']),mode:'write'},
  'collection.describe':{input:object()},
  'collection.inspect':{input:object({source_id:text,codes:{type:'array',items:text},start:text,end:text,fields:{type:'array',items:text}},['source_id'])},
  'collection.run':{input:{oneOf:[object({market:text,command:{enum:['range','latest','check','status']},data:{type:'array',items:text},codes:{type:'array',items:text},fields:{type:'array',items:text},start:text,end:text,refresh:boolean},['market','command']),{type:'object',required:['source_id'],properties:{source_id:text},not:{required:['market']},additionalProperties:true}]},mode:'write'},

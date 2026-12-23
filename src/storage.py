@@ -183,11 +183,10 @@ class DataStore:
         """How much RAM DuckDB may hold, as a decision instead of a default.
 
         DuckDB takes 80% of the machine and, with no ``temp_directory``, has
-        nowhere to spill. On a 16 GB laptop that is a 12.7 GiB ceiling that
-        the first wide scan hits -- and hitting it raises an error instead of
-        slowing down. A collector that only warns about that error then
-        reports a five-hour run as a success. Half the machine, plus a spill
-        directory, turns the ceiling into a speed limit.
+        nowhere to spill. On a 16 GB laptop running desktop apps alongside a
+        persistent ``launchd`` daemon, half the machine (8 GB) still collides
+        with Jetsam; cap persistent daemons at quarter-RAM (<= 3 GB) unless
+        overridden via ``LIANGHUA_MEMORY_LIMIT``.
         """
         override = (os.environ.get('LIANGHUA_MEMORY_LIMIT') or '').replace(' ', '').upper()
         if override:
@@ -201,17 +200,28 @@ class DataStore:
                 raise DataError('invalid_setting', 'LIANGHUA_MEMORY_LIMIT must look like 4GB')
             return override
         try:
-            total = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+            total_gb = int(os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') / (1 << 30))
         except (AttributeError, ValueError, OSError):
-            return '4GB'
-        return f'{max(1, int(total / (1 << 30) / 2))}GB'
+            total_gb = 8
+        if os.environ.get('LIANGHUA_STARTED_BY') == 'launchd':
+            return f'{max(1, min(3, total_gb // 4))}GB'
+        return f'{max(1, total_gb // 2)}GB'
+
+    @staticmethod
+    def _threads():
+        override = (os.environ.get('LIANGHUA_DUCKDB_THREADS') or '').strip()
+        if override.isdigit() and int(override) >= 1:
+            return int(override)
+        return max(1, min(4, os.cpu_count() or 4))
 
     def _tune(self, connection):
-        """Name the two numbers DuckDB otherwise infers from the host."""
-        spill = self.root / 'temp'
-        spill.mkdir(parents=True, exist_ok=True)
-        connection.execute(f'SET memory_limit={literal(self._memory_limit())}')
-        connection.execute(f'SET temp_directory={literal(str(spill))}')
+        """Apply unified official DuckDB memory/thread/spill settings."""
+        configure_duckdb(
+            connection,
+            temp_directory=self.root / 'temp',
+            memory_limit=self._memory_limit(),
+            threads=self._threads(),
+        )
 
     def close(self):
         with self._lock, self._guard:
@@ -969,3 +979,26 @@ class DataStore:
             else:
                 target = 'lake.main.' + quote(table.name)
             self._connection.execute('DELETE FROM ' + target + where, values)
+
+
+def configure_duckdb(connection, *, temp_directory: Path | None = None,
+                     memory_limit: str | None = None, threads: int | None = None) -> None:
+    """Apply official DuckDB memory-safety and allocator-flush tuning to any connection."""
+    limit = memory_limit or DataStore._memory_limit()
+    workers = threads or DataStore._threads()
+    connection.execute(f'SET memory_limit={literal(limit)}')
+    connection.execute(f'SET threads={int(workers)}')
+    connection.execute('SET preserve_insertion_order=false')
+    if temp_directory is not None:
+        spill = Path(temp_directory)
+        spill.mkdir(parents=True, exist_ok=True)
+        connection.execute(f'SET temp_directory={literal(str(spill))}')
+    for pragma in (
+        'SET allocator_background_threads=true',
+        "SET allocator_flush_threshold='32MB'",
+        "SET allocator_bulk_deallocation_flush_threshold='64MB'",
+    ):
+        try:
+            connection.execute(pragma)
+        except duckdb.Error:
+            pass

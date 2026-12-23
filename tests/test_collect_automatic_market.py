@@ -1211,6 +1211,19 @@ class AutomaticMarketTests(unittest.TestCase):
         facts = {item['label']: item['value'] for item in self.collect.console()[0]['facts']}
         self.assertNotIn('进度停滞', facts)
 
+    def test_sources_validate_delay_seconds_and_checked_in_seed_registry(self):
+        import json
+        from pathlib import Path
+        seed = json.loads((Path(__file__).resolve().parents[1] / 'data' / 'source' / 'registry' / 'sources.json').read_text())
+        for item in seed.get('sources', []):
+            Sources._validate(item)
+        valid = {'id': 'idx_delayed', 'name': 'Delayed', 'method': 'daily',
+                 'frequency': 'daily', 'defaults': {}, 'delay_seconds': 10800}
+        Sources._validate(valid)
+        for bad in (-1, '10800', True):
+            with self.assertRaises(TypeError):
+                Sources._validate({**valid, 'delay_seconds': bad})
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import hashlib
 import json
 from math import sqrt
 import time
@@ -292,6 +293,36 @@ def evaluate_walk_forward_series(
     }
 
 
+def _arena_slug_and_label(module: str, params: dict | None) -> tuple[str, str]:
+    short = module.rsplit(".", 1)[-1]
+    clean_params = dict(params or {})
+    if short == "multi_factor" and clean_params:
+        factors = str(clean_params.get("factors") or "all").strip()
+        exp_mode = str(clean_params.get("exposure_mode") or "").strip()
+        wm = str(clean_params.get("weight_method") or "dynamic_ridge").strip()
+        parts = [short]
+        if "," not in factors and len(factors) <= 24:
+            parts.append(factors)
+        else:
+            digest = hashlib.sha1(
+                json.dumps(clean_params, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+            ).hexdigest()[:6]
+            parts.append(f"f{len(factors.split(','))}_{digest}")
+        if exp_mode and exp_mode != "vol_target":
+            parts.append(exp_mode)
+        if wm and wm != "dynamic_ridge":
+            parts.append(wm)
+        slug = paper.normalize_arena_id("_".join(parts))
+        label_bits = [factors if "," not in factors else f"{len(factors.split(','))}因子"]
+        if exp_mode and exp_mode != "vol_target":
+            label_bits.append(exp_mode)
+        if wm and wm != "dynamic_ridge":
+            label_bits.append(wm)
+        return slug, f"multi_factor ({' · '.join(label_bits)})"
+    slug = paper.normalize_arena_id(short)
+    return slug, short
+
+
 def reconcile(
     root: Path,
     research,
@@ -300,32 +331,34 @@ def reconcile(
     dry_run: bool = True,
     allocator_id: str = "inverse_vol",
     max_pillars: int = 4,
+    max_arenas: int = 8,
     is_window: int | None = None,
     oos_window: int | None = None,
     min_obs: int = 500,
     max_corr: float = 0.65,
 ) -> dict:
-    """Run one full Walk-Forward closed-loop observe -> evaluate -> synthesize -> act cycle.
+    """Run one full Walk-Forward closed-loop observe -> evaluate -> enroll -> graduate cycle.
 
-    Automatically stitches multi-interval runs (e.g. 2014-2017 + 2018-2021 + 2022-2026)
-    sharing the exact same (strategy_id, parameters) so full 10-13 year bull/bear
-    Walk-Forward validation runs in seconds with zero re-backtesting.
+    - Discovers all AST-clean, gate-passing candidates across the full stitched archive.
+    - Auto-enrolls healthy candidates (with frozen immutable params configs) into the
+      parallel Paper Arena so multiple healthy strategies run side-by-side in forward OOS.
+    - Evaluates frequency-calibrated graduation gates on all active arenas and creates a
+      pending promotion proposal on Real Live (never silently moving real live capital).
     """
     t0 = time.perf_counter()
     root = Path(root)
+    live_book = paper.report(root, ledger_id="live")
     state = paper.selection_state(root)
     active = state["active"]
-    active_mods = [item["module"] for item in active.get("strategies") or []]
+    active_strategies = (live_book.get("strategies") or []) if live_book.get("mode") == "live" and live_book.get("rows") else (active.get("strategies") or [])
+    active_mods = [item["module"] for item in active_strategies]
 
-    # 1. Observe & Evaluate current live champion
+    # 1. Observe & Evaluate current live champion (standby is valid & healthy when awaiting graduation)
     champion_issues = []
-    if not active_mods:
-        champion_issues.append("当前实盘为空（已暂停）")
-    else:
-        for mod in active_mods:
-            ok, msg = _is_clean_strategy(mod)
-            if not ok:
-                champion_issues.append(f"{mod.split('.')[-1]}：{msg}")
+    for mod in active_mods:
+        ok, msg = _is_clean_strategy(mod)
+        if not ok:
+            champion_issues.append(f"{mod.split('.')[-1]}：{msg}")
     champion_healthy = len(champion_issues) == 0
 
     # 2. Group archived runs by (strategy_id, canonical_params) to stitch multi-interval batches
@@ -341,19 +374,17 @@ def reconcile(
         pkey = json.dumps(item.get("parameters") or {}, sort_keys=True, ensure_ascii=False, default=str)
         param_groups.setdefault((item["strategy_id"], pkey), []).append(item)
 
-    # For each AST-clean strategy, pick the parameter set with the widest stitched coverage
-    best_group_by_strat: dict[str, tuple[tuple[int, int, float], list[dict]]] = {}
+    # Keep the widest stitched batch per (strategy_id, distinct preset bucket)
+    best_group_by_key: dict[str, tuple[tuple[int, int, float], str, dict, list[dict]]] = {}
     clean_cache: dict[str, bool] = {}
     for (sid, _pkey), group in param_groups.items():
+        if sid.rsplit(".", 1)[-1].startswith("exp_"):
+            continue
         if sid not in clean_cache:
             clean_cache[sid] = _is_clean_strategy(sid)[0]
         if not clean_cache[sid]:
             continue
-        # Deduplicate repeated runs of identical batch/span by keeping latest id per observation bucket
         unique_runs = sorted(group, key=lambda r: (0 if r["id"] in lake_ids else 1, r["id"]))
-        # Estimate total distinct observations (cap per-interval batch sum)
-        lake_cnt = sum(1 for r in unique_runs if r["id"] in lake_ids)
-        # Prefer multi-interval batches (same batch prefix before '-interval-')
         batches: dict[str, list[dict]] = {}
         for r in unique_runs:
             rid = str(r["id"])
@@ -372,16 +403,18 @@ def reconcile(
             continue
         mean_sr = float(np.mean([x["metrics"]["sharpe"] for x in best_batch]))
         rank_key = (1 if est_obs >= 2500 else (1 if est_obs >= 1000 else 0), est_obs, mean_sr)
-        prev = best_group_by_strat.get(sid)
+        params = dict(best_batch[0].get("parameters") or {})
+        bucket_key = _arena_slug_and_label(sid, params)[0] if sid.rsplit(".", 1)[-1] == "multi_factor" else sid
+        prev = best_group_by_key.get(bucket_key)
         if prev is None or rank_key > prev[0]:
-            best_group_by_strat[sid] = (rank_key, best_batch)
+            best_group_by_key[bucket_key] = (rank_key, sid, params, best_batch)
 
     # Batch-fetch all lake equity series in a single DuckDB scan
-    all_lake_ids = [r["id"] for _, batch in best_group_by_strat.values() for r in batch if r["id"] in lake_ids]
+    all_lake_ids = [r["id"] for _, _, _, batch in best_group_by_key.values() for r in batch if r["id"] in lake_ids]
     lake_series = research._equity_series_batch(all_lake_ids) if all_lake_ids else {}
 
     loaded = []
-    for sid, (_rk, batch) in sorted(best_group_by_strat.items(), key=lambda kv: (-kv[1][0][1], -kv[1][0][2])):
+    for _bucket, (_rk, sid, params, batch) in sorted(best_group_by_key.items(), key=lambda kv: (-kv[1][0][1], -kv[1][0][2])):
         merged: dict[str, float] = {}
         for r in batch:
             rid = r["id"]
@@ -394,14 +427,16 @@ def reconcile(
         if len(merged) >= min_obs:
             dates = sorted(merged.keys())
             rets = np.asarray([merged[d] for d in dates], dtype=float)
-            loaded.append((sid, batch, dates, rets, merged))
+            loaded.append((sid, batch, dates, rets, merged, params))
 
     if not loaded:
         return {
             "action": "keep", "applied": False, "dry_run": dry_run,
             "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
-            "champion": {"strategies": active.get("strategies") or [], "healthy": champion_healthy, "issues": champion_issues},
-            "challenger": None, "reason": "归档中没有满足步进验证长度的干净候选策略，保持现状。",
+            "champion": {"strategies": active_strategies, "healthy": champion_healthy, "issues": champion_issues},
+            "challenger": None, "healthy_candidates": [], "arenas_enrolled": [], "graduated": [],
+            "pending_promotion": live_book.get("pending_promotion"),
+            "reason": "归档中没有满足步进验证长度的干净候选策略，保持现状。",
         }
 
     # Dynamic recency cutoff: within 180 calendar days of the freshest archived data in the store
@@ -445,28 +480,46 @@ def reconcile(
     ndq_oos = _benchmark_return(benchmarks, oos_dates[0], oos_dates[-1])
     beats_oos = ndq_oos is None or m["total_return"] > ndq_oos
 
-    # Also evaluate each individual AST-clean strategy on the exact same OOS window so a strong
-    # standalone dynamic strategy (e.g. online multi-factor ridge) is never forced to be diluted
-    # by weaker legacy strategies. Pick whichever challenger (blend vs best standalone) is stronger.
+    # Evaluate every AST-clean candidate on the exact same OOS window and collect ALL healthy ones
     oos_set = set(oos_dates)
     oos_mask = np.asarray([d in oos_set for d in common_dates], dtype=bool)
     is_mask = ~oos_mask
     best_single = None
+    healthy_candidates: list[dict] = []
     for idx, entry in enumerate(fresh):
+        short_mod = entry[0].rsplit(".", 1)[-1]
+        if short_mod.startswith("exp_"):
+            continue
         s_oos = matrix[oos_mask, idx]
         s_is = matrix[is_mask, idx]
         sm = _metrics(s_oos)
         s_sr = sm["sharpe"] or 0.0
+        s_mdd = sm.get("max_drawdown")
         s_is_sr = _sharpe(s_is) if int(is_mask.sum()) >= 60 else s_sr
         s_wfe = (s_sr / s_is_sr) if s_is_sr > 1e-6 else 0.0
         s_beats = ndq_oos is None or sm["total_return"] > ndq_oos
-        s_ok = s_beats and s_is_sr > 0.30 and s_wfe >= 0.50 and s_sr > 0.80
-        if s_ok and (best_single is None or s_sr > best_single["sharpe"]):
-            best_single = {
-                "idx": idx, "module": entry[0], "metrics": sm, "sharpe": s_sr,
-                "wfe": round(s_wfe, 4), "is_sharpe": round(s_is_sr, 3),
-                "stab": stability(oos_dates, s_oos), "beats": s_beats,
+        s_mdd_ok = s_mdd is None or float(s_mdd) >= -0.35
+        s_ok = s_beats and s_mdd_ok and s_is_sr > 0.30 and s_wfe >= 0.50 and s_sr > 0.80
+        if s_ok:
+            slug, label = _arena_slug_and_label(entry[0], entry[5])
+            cand = {
+                "idx": idx,
+                "arena_id": slug,
+                "label": label,
+                "module": entry[0],
+                "params": entry[5],
+                "metrics": sm,
+                "sharpe": round(s_sr, 3),
+                "wfe": round(s_wfe, 4),
+                "is_sharpe": round(s_is_sr, 3),
+                "stab": stability(oos_dates, s_oos),
+                "beats": s_beats,
+                "span": [oos_dates[0], oos_dates[-1]],
             }
+            healthy_candidates.append(cand)
+            if best_single is None or s_sr > best_single["sharpe"]:
+                best_single = cand
+    healthy_candidates.sort(key=lambda c: (-c["sharpe"], -(c["metrics"].get("total_return") or 0.0)))
 
     blend_sr = m["sharpe"] or 0.0
     blend_ok = beats_oos and wf["wfe"] >= 0.50 and blend_sr > 0.80
@@ -515,64 +568,115 @@ def reconcile(
         "avg_annual_turnover": eff_turnover,
     }
 
-    # Head-to-head Champion OOS Sharpe (when champion is healthy and present in fresh pool)
-    fresh_idx = {entry[0]: i for i, entry in enumerate(fresh)}
+    # Head-to-head Champion OOS Sharpe (when champion is active and present in fresh pool)
+    fresh_idx: dict[str, int] = {}
+    for i, entry in enumerate(fresh):
+        fresh_idx.setdefault(entry[0], i)
     champ_oos_sr = None
     if champion_healthy and active_mods and all(mod in fresh_idx for mod in active_mods):
-        w_vec = np.array([item.get("weight", 1.0) for item in active.get("strategies") or []], dtype=float)
+        w_vec = np.array([item.get("weight", 1.0) for item in active_strategies], dtype=float)
         w_vec = w_vec / w_vec.sum()
         champ_mat = matrix[oos_mask][:, [fresh_idx[mod] for mod in active_mods]]
         champ_oos_sr = _sharpe(champ_mat @ w_vec)
 
-    # Decision with fail-safe eviction, WFE & hysteresis guard
-    challenger_mods = {s["module"] for s in challenger_strategies}
-    same_set = set(active_mods) == challenger_mods and len(active_mods) == len(challenger_strategies)
-    oos_sr = m["sharpe"] or 0.0
-    challenger_ok = beats_oos and eff_wfe >= 0.50 and oos_sr > 0.80
-
-    if not champion_healthy and not challenger_ok:
-        if active_mods:
-            decision = "evict"
-            reason = (f"故障安全撤下：当前实盘未通过硬门禁（{'；'.join(champion_issues)}），"
-                      f"且暂无达标替代组合（OOS 夏普 {oos_sr:.2f}，WFE {eff_wfe*100:.0f}%，跑赢纳指={'是' if beats_oos else '否'}）；"
-                      f"自动备份并撤下不合格实盘，清空下日委托。")
-        else:
-            decision = "keep"
-            reason = (f"实盘已处于空仓保护状态，且暂无达标组合（OOS 夏普 {oos_sr:.2f}，"
-                      f"WFE {eff_wfe*100:.0f}%，跑赢纳指={'是' if beats_oos else '否'}），继续空仓等待。")
-    elif not challenger_ok:
-        decision = "keep"
-        reason = (f"当前实盘健康；步进样本外候选未达标（OOS 夏普 {oos_sr:.2f}，WFE {eff_wfe*100:.0f}%，"
-                  f"跑赢纳指={'是' if beats_oos else '否'}），保持现状。")
-    elif not champion_healthy:
-        decision = "replace"
-        reason = (f"当前实盘未通过硬门禁（{'；'.join(champion_issues)}），"
-                  f"自动上线达标挑战者（{eff_alloc_name}：OOS 收益 {m['total_return']*100:+.1f}%，夏普 {oos_sr:.2f}，"
-                  f"回撤 {m['max_drawdown']*100:.1f}%，WFE {eff_wfe*100:.0f}%，跑赢纳指）。")
-    elif same_set:
-        decision = "keep"
-        reason = "当前实盘已是最优达标方案且全部健康，无需替换。"
-    elif champ_oos_sr is not None and oos_sr < champ_oos_sr + 0.15:
-        decision = "keep"
-        reason = f"当前实盘健康（OOS 夏普 {champ_oos_sr:.2f}），挑战者（{oos_sr:.2f}）未超过 +0.15 迟滞门槛，防抖动不替换。"
-    else:
-        decision = "replace"
-        reason = (f"挑战者步进样本外表现显著更优（{eff_alloc_name}：OOS 收益 {m['total_return']*100:+.1f}%，"
-                  f"夏普 {oos_sr:.2f}，WFE {eff_wfe*100:.0f}%，回撤 {m['max_drawdown']*100:.1f}%）。")
-
+    # 3. Parallel Paper Arena Enrollment + Frequency-Calibrated Graduation Proposal (never silently swaps Real Live)
+    arenas_enrolled: list[str] = []
+    disqualified_ids: list[str] = []
+    graduated_arenas: list[dict] = []
+    pending_promotion = live_book.get("pending_promotion")
     applied = False
-    new_state = state
+
     if not dry_run:
-        if decision == "replace":
-            new_state = paper.switch_selection(
-                root, challenger_strategies, reason=f"auto_walk_forward:{challenger_info['allocator']}",
+        paper.ensure_dual_track(root)
+        for cand in healthy_candidates[:max_arenas]:
+            cfg_rel = paper.freeze_strategy_config(
+                root,
+                arena_id=cand["arena_id"],
+                module=cand["module"],
+                params=cand["params"] or None,
             )
-            applied = True
-        elif decision == "evict":
-            new_state = paper.switch_selection(
-                root, [], reason=f"auto_evict:{';'.join(champion_issues)}",
+            bt_meta = {
+                "oos_sharpe": cand["sharpe"],
+                "is_sharpe": cand["is_sharpe"],
+                "wfe": cand["wfe"],
+                "oos_return": cand["metrics"].get("total_return"),
+                "oos_max_drawdown": cand["metrics"].get("max_drawdown"),
+                "span": cand["span"],
+            }
+            enrolled = paper.register_arena(
+                root,
+                arena_id=cand["arena_id"],
+                module=cand["module"],
+                config_rel=cfg_rel,
+                label=cand["label"],
+                backtest_meta=bt_meta,
+                reason="auto_walk_forward",
             )
-            applied = True
+            if enrolled.get("created"):
+                arenas_enrolled.append(enrolled["arena_id"])
+                applied = True
+
+        # Check graduation and circuit-breaker status across all arenas
+        arenas = paper.list_arenas(root)
+        for arena in arenas:
+            grad = arena["graduation"]
+            if arena["arena_status"] == "active" and grad["disqualified"]:
+                paper.set_arena_status(root, arena["arena_id"], "disqualified", reason="live_circuit_breaker")
+                disqualified_ids.append(arena["arena_id"])
+                applied = True
+            elif grad["ready"] and arena["arena_status"] == "active":
+                graduated_arenas.append(arena)
+
+        live_now = paper.report(root, ledger_id="live")
+        if graduated_arenas:
+            best_grad = max(
+                graduated_arenas,
+                key=lambda a: (
+                    a["graduation"]["sharpe"] if a["graduation"]["sharpe"] is not None else -99.0,
+                    a["graduation"]["total_return"] if a["graduation"]["total_return"] is not None else -99.0,
+                ),
+            )
+            live_is_standby = not live_now.get("strategy")
+            already_same = live_now.get("promoted_from") == best_grad["arena_id"]
+            existing_prop = live_now.get("pending_promotion") or {}
+            can_propose = live_is_standby
+            if not live_is_standby and not already_same:
+                live_grad = paper.evaluate_graduation(live_now, root)
+                cand_sr = best_grad["graduation"]["sharpe"]
+                live_sr = live_grad.get("sharpe")
+                if cand_sr is not None and (live_sr is None or cand_sr >= live_sr + 0.15):
+                    can_propose = True
+            if can_propose and existing_prop.get("arena_id") != best_grad["arena_id"]:
+                g = best_grad["graduation"]
+                pending_promotion = paper.propose_promotion(
+                    root,
+                    best_grad["arena_id"],
+                    reason=(
+                        f"模拟盘已满 {g['days']}/{g['min_days']} 交易日（{g['frequency_label']} · "
+                        f"{g['rebalances']}/{g['min_rebalances']} 次调仓），累计收益 "
+                        f"{(g['total_return'] or 0) * 100:+.2f}%、回撤 {(g['max_drawdown'] or 0) * 100:.1f}%，满足毕业条件，待你确认切入实盘。"
+                    ),
+                )
+                applied = True
+    else:
+        for arena in paper.list_arenas(root):
+            if arena["graduation"]["ready"] and arena["arena_status"] == "active":
+                graduated_arenas.append(arena)
+
+    # 4. Human-readable decision summary
+    if pending_promotion:
+        decision = "propose_promotion"
+        reason = f"有模拟盘已达毕业标准（{pending_promotion.get('label')}），已生成实盘晋升待审批卡片，等待确认后切入真正实盘。"
+    elif arenas_enrolled:
+        decision = "enroll"
+        reason = f"已自动将 {len(arenas_enrolled)} 个健康达标策略加入模拟实盘竞技场并行孵化（{', '.join(arenas_enrolled)}）；真正实盘保持稳健等待毕业。"
+    elif healthy_candidates:
+        decision = "keep"
+        names = "、".join(c["label"] for c in healthy_candidates[:4])
+        reason = f"发现 {len(healthy_candidates)} 个健康达标策略（{names}），模拟实盘并行孵化中，等待达到按频率计算的毕业观察期。"
+    else:
+        decision = "keep"
+        reason = "暂未发现新的全门禁达标策略，现有实盘与模拟竞技场保持现状。"
 
     return {
         "action": decision,
@@ -580,12 +684,29 @@ def reconcile(
         "dry_run": dry_run,
         "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
         "champion": {
-            "strategies": active.get("strategies") or [],
+            "strategies": active_strategies,
             "healthy": champion_healthy,
             "issues": champion_issues,
             "oos_sharpe": None if champ_oos_sr is None else round(champ_oos_sr, 3),
         },
         "challenger": challenger_info,
+        "healthy_candidates": [
+            {
+                "arena_id": c["arena_id"],
+                "label": c["label"],
+                "module": c["module"],
+                "sharpe": c["sharpe"],
+                "wfe": c["wfe"],
+                "total_return": c["metrics"].get("total_return"),
+                "max_drawdown": c["metrics"].get("max_drawdown"),
+                "span": c["span"],
+            }
+            for c in healthy_candidates
+        ],
+        "arenas_enrolled": arenas_enrolled,
+        "disqualified_arenas": disqualified_ids,
+        "graduated": [a["arena_id"] for a in graduated_arenas],
+        "pending_promotion": pending_promotion,
         "reason": reason,
-        "selection": new_state,
+        "selection": paper.selection_state(root),
     }

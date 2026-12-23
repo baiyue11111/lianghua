@@ -189,6 +189,24 @@ class DuckLakeAdapterTests(unittest.TestCase):
         self.assertEqual(res.records[1].opening_eligible, ('600003',))
         self.assertIn('lake:st_bars', res.provenance['market']['source_hashes'])
 
+    def test_parquet_daily_filter_uses_manifest_digest_instead_of_row_fingerprint(self):
+        self.data.put_rows('st_bars_pq', [
+            {'code': 'sh.600003', 'date': date(2020, 1, 2), 'close': 10.0, 'isST': 0.0},
+            {'code': 'sh.600004', 'date': date(2020, 1, 2), 'close': 10.0, 'isST': 1.0},
+            {'code': 'sh.600003', 'date': date(2020, 1, 3), 'close': 10.0, 'isST': 0.0},
+            {'code': 'sh.600004', 'date': date(2020, 1, 3), 'close': 10.0, 'isST': 0.0},
+        ], keys=('code', 'date'), storage='parquet')
+        manifest = self.data.manifest('fixture')
+        manifest['inputs']['bars'] = 'lake:st_bars_pq'
+        self.data.save_manifest('fixture', manifest)
+        self.entry['fields'] = {'isST': {'source': 'daily', 'column': 'isST', 'type': 'number'}}
+        self.register()
+        req = self.query(filters=[{'field': 'isST', 'op': 'eq', 'value': 0}])
+        with patch.object(self.data._store, 'fingerprint', side_effect=AssertionError('must not scan all rows')):
+            res = Adapter.market(self.data, req, self.dataset())
+        self.assertEqual(res.provenance['market']['source_hashes']['lake:st_bars_pq'],
+                         self.data.manifest_digest('lake:st_bars_pq'))
+
 
 class DuckLakeViewsTests(unittest.TestCase):
     def setUp(self):

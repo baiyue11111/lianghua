@@ -422,6 +422,13 @@ def _market_table(data, binding, label, *, filters=()):
     return reference, data.table(reference, filters=filters)
 
 
+def _table_evidence(data, reference: str) -> str:
+    """Hash a table reference using O(parts) manifest_digest for lake parquet tables."""
+    if isinstance(reference, str) and reference.startswith("lake:") and hasattr(data, "manifest_digest"):
+        return data.manifest_digest(reference)
+    return data.evidence(reference)
+
+
 def _load_columnar_daily_bars(data, dataset_id, columns, symbols_norm, days):
     """Load extra daily bar columns (e.g. isST, tradestatus) directly into (N, T) float64 arrays."""
     import pyarrow as pa
@@ -438,10 +445,13 @@ def _load_columnar_daily_bars(data, dataset_id, columns, symbols_norm, days):
     start_val = days[0] if date_is_date else days[0].isoformat()
     end_val = days[-1] if date_is_date else days[-1].isoformat()
     aliases = sorted({alias for code in symbols_norm for alias in (code, code.split(".")[-1])})
+    query_filters = [Filter("date", "ge", start_val), Filter("date", "le", end_val)]
+    if len(aliases) <= 256:
+        query_filters.insert(0, Filter("code", "in", aliases))
     table = data.table(
         bars_ref,
         columns=["code", "date", *columns],
-        filters=(Filter("code", "in", aliases), Filter("date", "ge", start_val), Filter("date", "le", end_val)),
+        filters=tuple(query_filters),
     )
     n_syms, n_days = len(symbols_norm), len(days)
     matrices = {col: np.full((n_syms, n_days), np.nan, dtype=np.float64) for col in columns}
@@ -555,7 +565,7 @@ def _prepare_market(data, query, dataset):
                 try:
                     bars_ref, extra_mats = _load_columnar_daily_bars(
                         data, query.dataset, missing_cols, active_norm, days)
-                    source_hashes[bars_ref] = data.evidence(bars_ref)
+                    source_hashes[bars_ref] = _table_evidence(data, bars_ref)
                 except (KeyError, TypeError, ValueError) as error:
                     raise DataError("market_data_missing", str(error)) from error
             active_rows = None
@@ -591,7 +601,7 @@ def _prepare_market(data, query, dataset):
                 try:
                     bars_ref, extra_mats = _load_columnar_daily_bars(
                         data, query.dataset, missing_cols, norm_symbols, days)
-                    source_hashes[bars_ref] = data.evidence(bars_ref)
+                    source_hashes[bars_ref] = _table_evidence(data, bars_ref)
                 except (KeyError, TypeError, ValueError):
                     extra_mats = {}
             norm_pos = {c: i for i, c in enumerate(norm_symbols)}
@@ -616,7 +626,7 @@ def _prepare_market(data, query, dataset):
 
     def read_rows(binding, label, *, filters=()):
         reference, table = _market_table(data, binding, label, filters=filters)
-        source_hashes[reference] = data.evidence(reference)
+        source_hashes[reference] = _table_evidence(data, reference)
         return tuple(table.to_pylist())
 
     member_binding = entry.get("members") if query.market.get("index") is not None else None

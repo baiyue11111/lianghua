@@ -541,5 +541,227 @@ class PaperLedgerTest(unittest.TestCase):
             self.assertEqual(after["today"]["equity"], 990_000.0 + 1000 * 11.0)
 
 
+class DualTrackArenaTest(unittest.TestCase):
+    def test_graduation_schedule_scales_with_rebalance_frequency(self):
+        daily = paper.graduation_schedule(1)
+        weekly = paper.graduation_schedule(5)
+        biweekly = paper.graduation_schedule(10)
+        monthly = paper.graduation_schedule(21)
+        quarterly = paper.graduation_schedule(63)
+        self.assertEqual((daily["frequency_label"], daily["min_days"], daily["min_rebalances"]), ("日频", 30, 20))
+        self.assertEqual((weekly["frequency_label"], weekly["min_days"], weekly["min_rebalances"]), ("周频", 63, 12))
+        self.assertEqual((biweekly["frequency_label"], biweekly["min_days"], biweekly["min_rebalances"]), ("双周频", 89, 8))
+        self.assertEqual((monthly["frequency_label"], monthly["min_days"], monthly["min_rebalances"]), ("月频", 129, 6))
+        self.assertEqual((quarterly["frequency_label"], quarterly["min_days"], quarterly["min_rebalances"]), ("季频", 189, 3))
+
+    def test_dual_track_migration_standby_and_twr_cashflow(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Legacy paper ledger running alpha158_dynamic_ridge
+            paper.record(
+                root, config="configs/alpha158_dynamic_ridge.json",
+                strategy="plugins.strategies.alpha158_dynamic_ridge",
+                start="2026-12-16", run_id="r1", last_at="2026-12-18",
+                final_equity=1_005_000.0, initial_cash=1_000_000.0,
+                equity=points(("2026-12-16", 1_000_000.0), ("2026-12-17", 1_002_000.0), ("2026-12-18", 1_005_000.0)),
+            )
+            mig = paper.ensure_dual_track(root, opening_day="2026-12-18")
+            self.assertEqual(mig["migrated_arena"], "alpha158_dynamic_ridge")
+            live = paper.report(root, ledger_id="live")
+            self.assertEqual(live["mode"], "live")
+            self.assertEqual(live["status"], "standby")
+            self.assertIsNone(live["strategy"])
+            self.assertEqual(live["today"]["equity"], 1_000_000.0)
+            self.assertAlmostEqual(live["nav"], 1.0)
+
+            # Standby cash advances flat on subsequent trading days
+            live2 = paper.record_standby_day(root, "2026-12-21", ledger_id="live")
+            self.assertEqual(live2["days"], 2)
+            self.assertEqual(live2["today"]["equity"], 1_000_000.0)
+            self.assertAlmostEqual(live2["nav"], 1.0)
+
+            # Deposit +200,000 via unitized TWR NAV: NAV must NOT jump!
+            after_dep = paper.record_cashflow(root, 200_000.0, note="定投追加")
+            self.assertEqual(after_dep["today"]["equity"], 1_200_000.0)
+            self.assertAlmostEqual(after_dep["nav"], 1.0, places=6)
+            self.assertAlmostEqual(after_dep["twr_pct"], 0.0, places=6)
+            self.assertEqual(after_dep["net_invested"], 1_200_000.0)
+
+            # Withdraw -50,000 preserves NAV; over-withdrawal fails cleanly
+            after_wd = paper.record_cashflow(root, -50_000.0, note="取出")
+            self.assertEqual(after_wd["today"]["equity"], 1_150_000.0)
+            self.assertAlmostEqual(after_wd["nav"], 1.0, places=6)
+            with self.assertRaises(ValueError):
+                paper.record_cashflow(root, -2_000_000.0)
+
+            # Legacy history survived intact in Paper Arena
+            arenas = paper.list_arenas(root)
+            self.assertEqual(len(arenas), 1)
+            self.assertEqual(arenas[0]["arena_id"], "alpha158_dynamic_ridge")
+            self.assertEqual(arenas[0]["days"], 3)
+
+    def test_arena_graduation_proposal_and_confirmed_promotion(self):
+        from datetime import date, timedelta
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paper.ensure_dual_track(root, opening_day="2026-12-18")
+            cfg_rel = paper.freeze_strategy_config(
+                root, arena_id="fast_daily", module="plugins.strategies.multi_factor",
+                params={"factors": "dedup_12_ml", "horizon": 1},
+            )
+            paper.register_arena(
+                root, arena_id="fast_daily", module="plugins.strategies.multi_factor",
+                config_rel=cfg_rel, label="multi_factor (daily)",
+            )
+            lid = paper.arena_ledger_id("fast_daily")
+            doc = paper._read(root, lid)
+            assert doc is not None
+            # Simulate 32 trading days with 22 rebalances, steady positive curve, tiny 8 bps execution drift
+            start = date(2026, 1, 2)
+            rows = []
+            eq = 1_000_000.0
+            for i in range(32):
+                d = (start + timedelta(days=i)).isoformat()
+                eq = eq * (1.0025 if i % 3 != 0 else 0.999)
+                row = {
+                    "at": d, "equity": round(eq, 2), "cash": 100_000.0, "positions": {"sh.600000": 1000},
+                    "trades": [{"symbol": "sh.600000", "side": "buy", "shares": 1000, "gross_amount": 500_000.0}] if i < 22 else [],
+                    "backtest": {"delta_bps": 8.0} if i < 10 else None,
+                }
+                if row["backtest"] is None:
+                    row.pop("backtest")
+                rows.append(row)
+            doc["paper_start"] = rows[0]["at"]
+            doc["rows"] = rows
+            paper._write(root, doc, lid)
+
+            grad = paper.evaluate_graduation(doc, root)
+            self.assertTrue(grad["ready"])
+            self.assertEqual(grad["stage"], "graduated")
+            self.assertTrue(all(grad["gates"].values()))
+
+            # Propose promotion: Real Live stays standby until user confirms!
+            prop = paper.propose_promotion(root, "fast_daily")
+            self.assertEqual(prop["arena_id"], "fast_daily")
+            live_before = paper.report(root, ledger_id="live")
+            self.assertIsNone(live_before["strategy"])
+            self.assertEqual(live_before["pending_promotion"]["arena_id"], "fast_daily")
+
+            # Confirm promotion: binds strategy, archives old live, sets strategy_started_at, clears proposal
+            promoted = paper.confirm_promotion(root, "fast_daily")
+            self.assertEqual(promoted["status"], "active")
+            self.assertEqual(promoted["strategy"], "plugins.strategies.multi_factor")
+            self.assertEqual(promoted["promoted_from"], "fast_daily")
+            self.assertIsNone(promoted["pending_promotion"])
+            self.assertIsNotNone(promoted["strategy_started_at"])
+
+    def test_arena_circuit_breaker_disqualifies_crash_or_severe_drift(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_rel = paper.freeze_strategy_config(
+                root, arena_id="broken_strat", module="plugins.strategies.multi_factor",
+                params={"horizon": 5},
+            )
+            paper.register_arena(
+                root, arena_id="broken_strat", module="plugins.strategies.multi_factor",
+                config_rel=cfg_rel,
+            )
+            lid = paper.arena_ledger_id("broken_strat")
+            doc = paper._read(root, lid)
+            assert doc is not None
+            doc["rows"] = [
+                {"at": "2026-01-02", "equity": 1_000_000.0, "cash": 0.0, "positions": {}, "trades": [], "backtest": {"delta_bps": 180.0}},
+                {"at": "2026-01-03", "equity": 980_000.0, "cash": 0.0, "positions": {}, "trades": [], "backtest": {"delta_bps": 210.0}},
+                {"at": "2026-01-04", "equity": 700_000.0, "cash": 0.0, "positions": {}, "trades": [], "backtest": {"delta_bps": 195.0}},
+            ]
+            grad = paper.evaluate_graduation(doc, root)
+            self.assertTrue(grad["disqualified"])
+            self.assertEqual(grad["stage"], "disqualified")
+            self.assertFalse(grad["ready"])
+
+    def test_unfilled_limit_order_does_not_flap_or_amplify_disk_writes(self):
+        from datetime import datetime, timedelta
+        from unittest import mock
+        from tests.fee_fixture import settlement
+
+        sym = "sh.600000"
+        now = datetime.fromisoformat("2026-12-03T09:30:01+08:00")
+        plan = {
+            "as_of": "2026-12-02", "next_session": "2026-12-03",
+            "created_at": "2026-12-02T20:00:00+08:00",
+            "orders": [{"symbol": sym, "side": "buy", "shares": 1000}],
+        }
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paper.record(
+                root, config="configs/demo.json", strategy="plugins.strategies.demo",
+                start="2026-12-02", run_id="r1", last_at="2026-12-02",
+                final_equity=1_000_000.0, initial_cash=1_000_000.0,
+                equity=[{"at": "2026-12-02", "equity": 1_000_000.0}], plan=plan,
+            )
+            engine = settlement(1_000_000)
+            args = dict(
+                rules=engine.trade_rules, limits=engine.limits,
+                liquidity_as_of=now.date() - timedelta(days=1),
+                amount20={sym: 1e8}, volume20={sym: 1e7},
+            )
+            admit_quote = {"date": "2026-12-03", "open": 10.0, "previous_close": 10.0, "price": 10.0,
+                           "volume": 10000, "data_at": now.isoformat(), "ask": [10.01, 1000], "bid": [10.0, 1000]}
+            paper.execute_open_quotes(root, quotes={sym: admit_quote}, now=now, **args)
+
+            # Price moves above limit (10.05 > 10.01) and ticks every 15s (crossing 10s quote_time boundary repeatedly).
+            # Must NOT flap limit_not_marketable <-> no_fresh_opposite_quote and must NOT rewrite ledger on every tick!
+            writes = 0
+            real_write = paper._write
+            def counted_write(*a, **kw):
+                nonlocal writes
+                writes += 1
+                return real_write(*a, **kw)
+
+            cur = now + timedelta(seconds=3)
+            last_tick = cur
+            with mock.patch.object(paper, "_write", side_effect=counted_write):
+                for i in range(120):
+                    cur += timedelta(seconds=3)
+                    if i % 5 == 0:
+                        last_tick = cur
+                    q = {**admit_quote, "ask": [10.05 + (i % 3) * 0.01, 500], "price": 10.05, "data_at": last_tick.isoformat()}
+                    paper.execute_open_quotes(root, quotes={sym: q}, now=cur, **args)
+
+            doc = paper._read(root)
+            assert doc is not None
+            events = doc["session"]["executed_plan"].get("events") or []
+            self.assertEqual(writes, 1)  # Only the initial transition writes; subsequent 119 ticks do ZERO disk writes!
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["reason"], "limit_not_marketable")
+            self.assertEqual(doc["session"]["pending"][0]["reason"], "limit_not_marketable")
+
+        # Legacy compaction collapses historical flapping pairs cleanly
+        flapping = {
+            "rows": [{
+                "at": "2026-12-21",
+                "executed_plan": {
+                    "events": [
+                        {"order_id": "o1", "symbol": sym, "reason": "limit_not_marketable" if i % 2 == 0 else "no_fresh_opposite_quote", "shares": 1000}
+                        for i in range(200)
+                    ]
+                },
+            }]
+        }
+        removed = paper.compact_plan_events(flapping)
+        self.assertEqual(removed, 199)
+        self.assertEqual(len(flapping["rows"][0]["executed_plan"]["events"]), 1)
+
+    def test_freeze_strategy_config_applies_default_cn_a_st_filter(self):
+        from backend import _market_excludes_st
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rel = paper.freeze_strategy_config(
+                root, arena_id="mf_clean", module="plugins.strategies.multi_factor", params={"horizon": 5},
+            )
+            cfg = json.loads((root / rel).read_text(encoding="utf-8"))
+            self.assertTrue(_market_excludes_st(cfg))
+
+
 if __name__ == "__main__":
     unittest.main()

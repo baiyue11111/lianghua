@@ -87,9 +87,20 @@ class MemoryCeilingTests(unittest.TestCase):
             data = build_data(Path(root))
             spill = data.scan(SQLQuery("SELECT current_setting('temp_directory') AS v")).table.to_pylist()[0]['v']
             self.assertEqual(Path(spill).resolve(), (Path(root) / 'data' / 'temp').resolve())
+            threads = data.scan(SQLQuery("SELECT current_setting('threads') AS v")).table.to_pylist()[0]['v']
+            self.assertLessEqual(int(threads), 4)
+            preserve = data.scan(SQLQuery("SELECT current_setting('preserve_insertion_order') AS v")).table.to_pylist()[0]['v']
+            self.assertFalse(bool(preserve))
             limit = data.scan(SQLQuery("SELECT current_setting('memory_limit') AS v")).table.to_pylist()[0]['v']
             self.assertNotIn('128.0 GiB', limit)
             data.close()
+
+    def test_launchd_daemon_uses_tighter_memory_ceiling(self):
+        with patch.dict(os.environ, {'LIANGHUA_STARTED_BY': 'launchd'}, clear=False):
+            os.environ.pop('LIANGHUA_MEMORY_LIMIT', None)
+            limit = DataStore._memory_limit()
+        self.assertTrue(limit.endswith('GB'))
+        self.assertLessEqual(int(limit[:-2]), 3)
 
 
 class RepeatedReadTests(unittest.TestCase):

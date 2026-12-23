@@ -11,7 +11,7 @@ import re
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
-from protocol import DataError, Filter, TableDef, TableQuery, _calendar_facts, _calendar_covers
+from protocol import DataError, Filter, SQLQuery, TableDef, TableQuery, TableSelect, _calendar_facts, _calendar_covers
 from .methods import DEFAULT_METHODS, source_block
 
 # A job has three states and one outcome. "How it ended" is not a state: nothing
@@ -92,6 +92,53 @@ class CalendarCoverageError(ValueError):
     pass
 
 
+_JOB_COLUMNS = {
+    'job_id': 'VARCHAR',
+    'settings': 'JSON',
+    'status': 'VARCHAR',
+    'source_id': 'VARCHAR',
+    'market': 'VARCHAR',
+    'outcome': 'VARCHAR',
+    'phase': 'VARCHAR',
+    'blocked_reason': 'VARCHAR',
+    'data_as_of': 'VARCHAR',
+    'started_at': 'VARCHAR',
+    'finished_at': 'VARCHAR',
+    'requested_start': 'VARCHAR',
+    'requested_end': 'VARCHAR',
+    'records': 'BIGINT',
+    'failure_count': 'BIGINT',
+}
+_JOB_UPDATES = tuple(c for c in _JOB_COLUMNS if c != 'job_id')
+_MAX_CACHED_FINISHED_JOBS = 64
+
+
+def _opt_str(value):
+    return None if value is None else str(value)
+
+
+def _job_row(job):
+    req = job.get('request') if isinstance(job.get('request'), dict) else {}
+    return {
+        'job_id': str(job['job_id']),
+        'settings': json.dumps(job, ensure_ascii=False, sort_keys=True,
+                               separators=(',', ':'), allow_nan=False),
+        'status': _opt_str(job.get('status')),
+        'source_id': _opt_str(job.get('source_id')),
+        'market': _opt_str(job.get('market')),
+        'outcome': _opt_str(job.get('outcome')),
+        'phase': _opt_str(job.get('phase')),
+        'blocked_reason': _opt_str(job.get('blocked_reason')),
+        'data_as_of': _opt_str(job.get('data_as_of')),
+        'started_at': _opt_str(job.get('started_at')),
+        'finished_at': _opt_str(job.get('finished_at')),
+        'requested_start': _opt_str(req.get('start')),
+        'requested_end': _opt_str(req.get('end')),
+        'records': int(job.get('records') or 0),
+        'failure_count': len(job.get('failures') or ()),
+    }
+
+
 class Collect:
     """One execution engine for manual and scheduled source collection."""
 
@@ -110,8 +157,7 @@ class Collect:
         self.slot_limit = max(1, limit)
         self._slots = threading.Semaphore(self.slot_limit)
         self._queued = set()
-        self.data.define(TableDef(
-            'collection_jobs', {'job_id': 'VARCHAR', 'settings': 'JSON'}, ('job_id',), ('settings',)))
+        self.data.define(TableDef('collection_jobs', _JOB_COLUMNS, ('job_id',), _JOB_UPDATES))
         self.data.define(TableDef(
             'collection_schedules', {'source_id': 'VARCHAR', 'settings': 'JSON'},
             ('source_id',), ('settings',)))
@@ -344,12 +390,12 @@ class Collect:
                 'label': f'{market_name} · {name}' if market_name else name, 'detail': detail}
 
     def _save(self, job):
-        self.data.put_rows('collection_jobs', [{'job_id': job['job_id'],
-            'settings': json.dumps(job, ensure_ascii=False, sort_keys=True,
-                                   separators=(',', ':'), allow_nan=False)}],
-            keys=('job_id',), refresh=True)
+        self.data.put_rows('collection_jobs', [_job_row(job)], keys=('job_id',), refresh=True)
         self._jobs[job['job_id']] = job
-
+        if len(self._jobs) > _MAX_CACHED_FINISHED_JOBS * 2:
+            finished_ids = [jid for jid, item in self._jobs.items() if item.get('status') == FINISHED]
+            for stale_id in finished_ids[:-_MAX_CACHED_FINISHED_JOBS]:
+                self._jobs.pop(stale_id, None)
         self._remember_job(job)
 
     def _remember_job(self, job):
@@ -876,14 +922,9 @@ class Collect:
                 if market_scope:
                     first = min(span['start'] for span in self.data.calendar(source['dataset_id'])['coverage'])
                     cursor = date.fromisoformat(first)
-                    for job in sorted((job for job in self._states('collection_jobs')
-                                       if job.get('source_id') == source['id']
-                                       and job.get('outcome') == 'succeeded'
-                                       and job.get('request', {}).get('start')
-                                       and job.get('request', {}).get('end')),
-                                      key=lambda job: job['request']['start']):
-                        left = date.fromisoformat(job['request']['start'])
-                        right = date.fromisoformat(job['request']['end'])
+                    for left_s, right_s in self._succeeded_ranges(source['id']):
+                        left = date.fromisoformat(left_s)
+                        right = date.fromisoformat(right_s)
                         if left > cursor:
                             break
                         if right >= cursor:
@@ -1039,16 +1080,109 @@ class Collect:
             with self._lock:
                 self._active.discard(source_id)
 
+    def _backfill_job_columns(self):
+        """Populate narrow query columns for legacy 2-column rows once, inside DuckDB (0 Python RAM)."""
+        missing = self.data.scan(SQLQuery(
+            "SELECT count(*) AS n FROM collection_jobs WHERE status IS NULL"
+        )).table.to_pylist()[0]['n']
+        if not missing:
+            return
+        self.data.put_rows(
+            'collection_jobs',
+            TableSelect(
+                "SELECT job_id, settings, "
+                "CAST(json_extract_string(settings, '$.status') AS VARCHAR) AS status, "
+                "CAST(json_extract_string(settings, '$.source_id') AS VARCHAR) AS source_id, "
+                "CAST(json_extract_string(settings, '$.market') AS VARCHAR) AS market, "
+                "CAST(json_extract_string(settings, '$.outcome') AS VARCHAR) AS outcome, "
+                "CAST(json_extract_string(settings, '$.phase') AS VARCHAR) AS phase, "
+                "CAST(json_extract_string(settings, '$.blocked_reason') AS VARCHAR) AS blocked_reason, "
+                "CAST(json_extract_string(settings, '$.data_as_of') AS VARCHAR) AS data_as_of, "
+                "CAST(json_extract_string(settings, '$.started_at') AS VARCHAR) AS started_at, "
+                "CAST(json_extract_string(settings, '$.finished_at') AS VARCHAR) AS finished_at, "
+                "CAST(json_extract_string(settings, '$.request.start') AS VARCHAR) AS requested_start, "
+                "CAST(json_extract_string(settings, '$.request.end') AS VARCHAR) AS requested_end, "
+                "CAST(coalesce(json_extract(settings, '$.records'), 0) AS BIGINT) AS records, "
+                "CAST(coalesce(json_array_length(json_extract(settings, '$.failures')), 0) AS BIGINT) AS failure_count "
+                "FROM collection_jobs WHERE status IS NULL"
+            ),
+            keys=('job_id',),
+            refresh=True,
+        )
+
+    def _succeeded_ranges(self, source_id):
+        try:
+            rows = self.data.scan(SQLQuery(
+                "SELECT requested_start, requested_end FROM collection_jobs "
+                "WHERE source_id = ? AND outcome = 'succeeded' "
+                "AND requested_start IS NOT NULL AND requested_end IS NOT NULL "
+                "ORDER BY requested_start",
+                (source_id,),
+            )).table.to_pylist()
+            return [(row['requested_start'], row['requested_end']) for row in rows]
+        except Exception:
+            return sorted(
+                (job['request']['start'], job['request']['end'])
+                for job in self._states('collection_jobs')
+                if job.get('source_id') == source_id and job.get('outcome') == 'succeeded'
+                and job.get('request', {}).get('start') and job.get('request', {}).get('end')
+            )
+
+    def _latest_jobs_by_source(self):
+        try:
+            rows = self.data.scan(SQLQuery(
+                "SELECT job_id, settings FROM collection_jobs WHERE job_id IN ("
+                "  SELECT job_id FROM collection_jobs "
+                "  WHERE source_id IS NOT NULL "
+                "  QUALIFY row_number() OVER ("
+                "    PARTITION BY source_id ORDER BY coalesce(started_at, '') DESC, job_id DESC"
+                "  ) = 1"
+                ")"
+            )).table.to_pylist()
+            return [self._settings(row) for row in rows]
+        except Exception:
+            return self._states('collection_jobs')
+
     def _recover_tasks(self):
         """Resolve jobs whose process is gone; leave the ones still held.
 
-        The old test was "status is running or fetched", which cannot tell a
-        live worker from a dead one and would fail a job another process was
-        still writing. The lease answers that, and a dead pid on this machine
-        answers it without waiting the lease out.
+        Column pruning keeps the 190+ MB ``settings`` JSON column untouched for
+        historical finished jobs: only active rows are read in full, and only
+        the latest finished summary per ``(source_id, market)`` is projected
+        from narrow scalar columns into console memory.
         """
-        for job in self._states('collection_jobs'):
-            if job.get('status') in (RUNNING, WAITING) and self._lease_dead(job):
+        try:
+            self._backfill_job_columns()
+            active_rows = self.data.scan(SQLQuery(
+                "SELECT job_id, settings FROM collection_jobs "
+                "WHERE status IN (?, ?)",
+                (RUNNING, WAITING),
+            )).table.to_pylist()
+            latest_finished = self.data.scan(SQLQuery(
+                "SELECT job_id, source_id, market, status, outcome, phase, blocked_reason, "
+                "data_as_of, started_at, finished_at, requested_end, records, failure_count "
+                "FROM collection_jobs WHERE status = ? "
+                "QUALIFY row_number() OVER ("
+                "  PARTITION BY source_id, market "
+                "  ORDER BY coalesce(finished_at, started_at, '') DESC, job_id DESC"
+                ") = 1",
+                (FINISHED,),
+            )).table.to_pylist()
+        except Exception:
+            for job in self._states('collection_jobs'):
+                if job.get('status') in (RUNNING, WAITING) and self._lease_dead(job):
+                    try:
+                        self._transition(job, 'expire', outcome='interrupted',
+                                         error="collection interrupted before publish")
+                    except ValueError:
+                        pass
+                self._jobs[job['job_id']] = job
+                self._remember_job(job)
+            return
+
+        for row in active_rows:
+            job = self._settings(row)
+            if self._lease_dead(job):
                 try:
                     self._transition(job, 'expire', outcome='interrupted',
                                      error="collection interrupted before publish")
@@ -1056,6 +1190,28 @@ class Collect:
                     pass
             self._jobs[job['job_id']] = job
             self._remember_job(job)
+
+        with self._console_lock:
+            for row in latest_finished:
+                at = row.get('finished_at') or row.get('started_at')
+                failures = int(row.get('failure_count') or 0)
+                outcome = row.get('outcome')
+                level = ('error' if outcome in ('failed', 'interrupted') else
+                         'warn' if outcome in ('partial', 'cancelled') or failures else 'ok')
+                event = {
+                    'job_id': row.get('job_id'), 'source_id': row.get('source_id'),
+                    'market': row.get('market'), 'status': row.get('status'),
+                    'outcome': outcome, 'phase': row.get('phase'),
+                    'blocked_reason': row.get('blocked_reason'), 'data_as_of': row.get('data_as_of'),
+                    'at': at, 'requested_end': row.get('requested_end'),
+                    'records': int(row.get('records') or 0), 'failure_count': failures,
+                    'progress': None, 'level': level,
+                    'order': (datetime.fromisoformat(at).timestamp() if at else float('-inf'), row['job_id']),
+                }
+                key = (event['source_id'], event['market'])
+                previous = self._console_finished.get(key)
+                if previous is None or event['order'] >= previous['order']:
+                    self._console_finished[key] = event
 
     @staticmethod
     def _fetch_view(job):
@@ -1251,6 +1407,12 @@ class Collect:
                     target[field] = state[field]
             source = registered.get(target['source_id'], {})
             daily = source.get('data_type') == 'daily' or source.get('method') == 'daily'
+            source_delay = source.get('delay_seconds')
+            if source_delay is None and source.get('method') == 'daily' and 'benchmark' in (source.get('modes') or ()):
+                # BaoStock publishes CN benchmark index closes ~17:30-18:00, after 15:30 retries expire.
+                source_delay = 10800
+            if isinstance(source_delay, int) and source_delay > plan['delay_seconds']:
+                target['delay_seconds'] = source_delay
             if source.get('data_type') == 'market_facts':
                 target['every_days'] = FACT_RECONCILE_DAYS
             if not state and not daily:
@@ -1432,7 +1594,7 @@ class Collect:
                     # had enough tries. Move the session on so the queue drains;
                     # the shortfall stays visible through coverage_pending.
                     changes.update(last_session=end.isoformat(), retry_at=None, retry_count=0)
-                    if not result.get('failures') and not result.get('blocked_reason'):
+                    if (verdict == 'fact' or not result.get('failures')) and not result.get('blocked_reason'):
                         changes['error'] = None
                     changes['next_at'] = (now + (time.monotonic() - started) + interval if interval else
                                           self._market_next(market, {**plan, **changes}, now))
@@ -1730,7 +1892,7 @@ class Collect:
     def handle(self, operation, value):
         value = value if isinstance(value, dict) else {}
         if operation == "collection.sources":
-            jobs = self._states('collection_jobs')
+            jobs = self._latest_jobs_by_source()
             return [self._source_view(source, jobs) for source in self.sources.list()]
         if operation == "collection.sync":
             request = dict(value.get("input", {}))
@@ -1881,7 +2043,7 @@ class Collect:
     def _source_view(self, source, jobs=()):
         source_id = source["id"]
         job = None
-        for item in jobs if jobs else self._states('collection_jobs'):
+        for item in jobs if jobs else self._latest_jobs_by_source():
             if item.get("source_id") == source_id:
                 if job is None or (item.get('started_at') or '') > (job.get('started_at') or ''):
                     job = item

@@ -47,7 +47,7 @@ class Sources:
         if not required <= set(source) or set(source) - required - {
                 "category", "data_type", "fields", "storage_id", "dataset_id", "calendar",
                 "provider", "price_basis", "columns", "availability", "source_file",
-                "code_format", "params", "modes", "default", "fallback"}:
+                "code_format", "params", "modes", "default", "fallback", "delay_seconds"}:
             raise ValueError("source descriptor fields are invalid")
         identity = source["id"]
         if (not isinstance(identity, str) or not identity
@@ -67,6 +67,9 @@ class Sources:
         if "fallback" in source and (not isinstance(source["fallback"], list)
                 or any(not isinstance(entry, str) or not entry for entry in source["fallback"])):
             raise TypeError("source fallback must be a list of source identities")
+        if "delay_seconds" in source and (type(source["delay_seconds"]) is not int
+                or source["delay_seconds"] < 0):
+            raise TypeError("source delay_seconds must be a non-negative integer")
         if 'code_format' in source:
             re.compile(source['code_format'])
 

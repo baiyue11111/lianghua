@@ -7,11 +7,27 @@ import shutil
 import sys
 
 
-def build(root: Path, paper: Path | None = None) -> bytes:
+def build(root: Path, paper: Path | None = None, *, feishu: bool = False) -> bytes:
     root = root.resolve()
     python = root / '.venv' / 'bin' / 'python'
     if not python.is_file():
         raise ValueError('项目虚拟环境缺少 Python：' + str(python))
+    if feishu:
+        return plistlib.dumps({
+            'Label': 'org.lianghua.feishu',
+            'ProgramArguments': [str(python), '-u', str(root / 'src' / 'feishu_bridge.py')],
+            'WorkingDirectory': str(root),
+            'RunAtLoad': True,
+            'KeepAlive': True,
+            'ThrottleInterval': 15,
+            'EnvironmentVariables': {
+                'LIANGHUA_STARTED_BY': 'launchd',
+                'PYTHONPATH': str(root / 'src'),
+                'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+            },
+            'StandardOutPath': str(root / 'data' / 'feishu_bridge.log'),
+            'StandardErrorPath': str(root / 'data' / 'feishu_bridge.log'),
+        }, sort_keys=False)
     if paper is not None:
         config = paper.resolve(strict=True)
         if not config.is_relative_to(root):
@@ -47,6 +63,11 @@ def build(root: Path, paper: Path | None = None) -> bytes:
 
 if __name__ == '__main__':
     if len(sys.argv) not in (2, 3):
-        raise SystemExit('用法：python tools/launchagent.py <输出路径> [实盘配置]')
-    Path(sys.argv[1]).write_bytes(build(Path(__file__).resolve().parent.parent,
-                                            Path(sys.argv[2]) if len(sys.argv) == 3 else None))
+        raise SystemExit('用法：python tools/launchagent.py <输出路径> [实盘配置|--feishu]')
+    arg2 = sys.argv[2] if len(sys.argv) == 3 else None
+    root_dir = Path(__file__).resolve().parent.parent
+    if arg2 == '--feishu':
+        payload = build(root_dir, feishu=True)
+    else:
+        payload = build(root_dir, Path(arg2) if arg2 else None)
+    Path(sys.argv[1]).write_bytes(payload)

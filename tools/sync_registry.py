@@ -22,17 +22,24 @@ from storage import DataStore
 
 def summarise(current, seed):
     """Report exactly what the write would change, before it changes it."""
-    before = {item['id']: item for item in current.get('sources', [])}
-    after = {item['id']: item for item in seed.get('sources', [])}
     lines = []
-    for identity in sorted(set(after) - set(before)):
-        lines.append(f'  + {identity}')
-    for identity in sorted(set(before) - set(after)):
-        lines.append(f'  - {identity}')
-    for identity in sorted(set(before) & set(after)):
-        if before[identity].get('fallback') != after[identity].get('fallback'):
-            lines.append(f'  ~ {identity}.fallback '
-                         f'{before[identity].get("fallback")} -> {after[identity].get("fallback")}')
+    for section in sorted(seed):
+        before_items = current.get(section, [])
+        after_items = seed.get(section, [])
+        if before_items == after_items:
+            continue
+        key_fn = lambda item: item.get('id') or item.get('scope') if isinstance(item, dict) else None
+        before = {key_fn(item): item for item in before_items if key_fn(item) is not None}
+        after = {key_fn(item): item for item in after_items if key_fn(item) is not None}
+        for identity in sorted(set(after) - set(before)):
+            lines.append(f'  + {section}.{identity}')
+        for identity in sorted(set(before) - set(after)):
+            lines.append(f'  - {section}.{identity}')
+        for identity in sorted(set(before) & set(after)):
+            if before[identity] != after[identity]:
+                changed = sorted(k for k in set(before[identity]) | set(after[identity])
+                                 if before[identity].get(k) != after[identity].get(k))
+                lines.append(f'  ~ {section}.{identity} ({", ".join(changed)})')
     return lines
 
 

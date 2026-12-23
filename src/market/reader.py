@@ -305,6 +305,12 @@ def _load_adjusted_panel(data, dataset, *, factor_start, factor_end, code_change
     if all(col in selected.schema.names for col in needed_cols):
         selected = selected.select(list(needed_cols))
     connection = duckdb.connect()
+    try:
+        from storage import configure_duckdb
+        spill = Path(data.root) / 'temp' if getattr(data, 'root', None) else None
+        configure_duckdb(connection, temp_directory=spill)
+    except Exception:  # noqa: BLE001
+        pass
     connection.register('raw_bars', selected)
     del selected
     try:
