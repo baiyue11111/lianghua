@@ -1219,6 +1219,9 @@ class AutomaticMarketTests(unittest.TestCase):
             Sources._validate(item)
         by_id = {item['id']: item for item in seed.get('sources', [])}
         self.assertEqual(by_id['daily_factors']['storage_id'], 'cn_a_factors')
+        self.assertEqual(by_id['daily_factors']['fallback'], ['tencent_daily_factors'])
+        self.assertEqual(by_id['tencent_daily_factors']['storage_id'], 'cn_a_factors')
+        self.assertEqual(by_id['etf_core_daily']['fallback'], ['etf_daily'])
         self.assertNotEqual(by_id['daily_factors']['storage_id'], by_id['daily']['storage_id'])
         self.assertEqual(by_id['daily_factors']['delay_seconds'], 10800)
         for market in seed.get('markets', []):

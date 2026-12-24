@@ -27,7 +27,8 @@ OUTCOMES = ('succeeded', 'partial', 'failed', 'cancelled', 'interrupted')
 # undifferentiated retry as an anti-pattern for this exact reason.
 RETRYABLE = ('SSLError', 'SSL:', 'UNEXPECTED_EOF', 'Max retries', 'Timeout',
              'timed out', 'URLError', 'ConnectionError', 'ConnectionReset',
-             'ConnectionRefused', 'RemoteDisconnected', '网络接收错误', 'Tunnel connection')
+             'ConnectionRefused', 'RemoteDisconnected', '网络接收错误', 'Tunnel connection',
+             '黑名单', 'login failed', 'Too Many Requests', 'HTTP 429', 'status 429')
 FACTUAL = ('no observations', 'not in the registered catalogue')
 RETRY_BASE, RETRY_CAP, RETRY_LIMIT = 300, 1800, 4
 # How often a fact table is reconciled when it has nothing outstanding. The
@@ -85,7 +86,7 @@ STALL_SECONDS = 120
 JOB_SUMMARY = {'running': '进行中', 'awaiting_publish': '等待入库', 'succeeded': '成功',
                'partial': '部分完成', 'failed': '失败', 'cancelled': '已取消', 'interrupted': '已中断'}
 BLOCK_SUMMARY = {'dns_unavailable': '数据源域名解析失败', 'permission_denied': '数据源访问权限不可用', 'proxy_unavailable': '数据源代理不可用',
-                 'source_busy': '同来源任务仍在运行', 'waiting_for_dependency': '等待前置任务'}
+                 'provider_blocked': '数据源限流或触发黑名单', 'source_busy': '同来源任务仍在运行', 'waiting_for_dependency': '等待前置任务'}
 
 
 class CalendarCoverageError(ValueError):
@@ -426,6 +427,8 @@ class Collect:
             detail += f'，目标截至 {job["requested_end"]}'
         if job['data_as_of']:
             detail += f'，本次记录截至 {job["data_as_of"]}'
+        if job.get('fallback_from'):
+            detail += f'（已由 {job["fallback_from"]} 自动切备源）'
         return {**{key: value for key, value in job.items() if key != 'order'},
                 'provider': provider, 'data_type': source.get('data_type'),
                 'label': f'{market_name} · {name}' if market_name else name, 'detail': detail}
@@ -450,7 +453,8 @@ class Collect:
         level = ('error' if outcome in ('failed', 'interrupted') else
                  'warn' if outcome in ('partial', 'cancelled') or failures else 'ok')
         event = {key: job.get(key) for key in (
-            'job_id', 'source_id', 'market', 'status', 'outcome', 'phase', 'blocked_reason', 'data_as_of')}
+            'job_id', 'source_id', 'market', 'status', 'outcome', 'phase',
+            'blocked_reason', 'data_as_of', 'fallback_from')}
         event.update(at=at, requested_end=job.get('request', {}).get('end'),
                      records=job.get('records', 0), failure_count=failures,
                      progress=deepcopy(job.get('progress')), level=level,
@@ -533,6 +537,91 @@ class Collect:
     def _states(self, table):
         return [self._settings(row) for row in self.data.scan(TableQuery(table)).table.to_pylist()]
 
+    def _run_with_fallback(self, source, request, *, starts=None, missing=None,
+                           size=25, split=True, market=None):
+        """Execute a source and transparently fail over to declared backup sources on wire/block errors."""
+        result = self._run(source, request, starts=starts, missing=missing,
+                           size=size, split=split, market=market)
+        if result.get('outcome') == 'succeeded':
+            return result
+        reason = (' | '.join(str(item.get('error') or '') for item in result.get('failures') or ())
+                  or str(result.get('error') or ''))
+        blocked = result.get('blocked_reason')
+        switch_eligible = (
+            retry_verdict(reason) == 'retry'
+            or blocked in ('provider_blocked', 'proxy_unavailable', 'dns_unavailable')
+        )
+        if not switch_eligible:
+            return result
+        backups = self.sources.fallbacks(source['id'])
+        if not backups:
+            return result
+
+        # Only ask backup providers for the remaining uncovered codes / missing sessions.
+        rem_missing = missing
+        rem_starts = starts
+        base_req = dict(request)
+        if missing is not None:
+            remaining = self.methods.pending_days(
+                source, list(missing), start=request.get('start'),
+                end=request.get('end'), fields=request.get('fields'),
+            )
+            rem_missing = {
+                code: sorted(set(days) & set((remaining or {}).get(code, ())))
+                for code, days in missing.items()
+            }
+            rem_missing = {code: days for code, days in rem_missing.items() if days}
+            if not rem_missing:
+                return result
+            base_req['codes'] = sorted(rem_missing)
+            absent = [d for ds in rem_missing.values() for d in ds]
+            base_req['start'] = min(absent)
+            base_req['end'] = max(absent)
+            if rem_starts is not None:
+                rem_starts = {c: rem_starts[c] for c in rem_missing if c in rem_starts}
+
+        for backup in backups:
+            b_req = {k: v for k, v in base_req.items() if k not in ('fields', 'adjustment', 'frequency')}
+            b_req['source_id'] = backup['id']
+            prepared = self.methods.prepare_request(backup, b_req)
+            alt = self._run(
+                backup, prepared, starts=rem_starts, missing=rem_missing,
+                size=max(size, 60) if backup.get('method') == 'tencent_daily_factors' else size,
+                split=backup.get('data_type') != 'quotes' and split,
+                market=market,
+                fallback_from=source['id'],
+            )
+            if alt.get('outcome') == 'succeeded' and (alt.get('records', 0) > 0 or not rem_missing):
+                return {
+                    **alt,
+                    'records': (result.get('records') or 0) + (alt.get('records') or 0),
+                    'fallback_from': source['id'],
+                }
+            if alt.get('records', 0) > 0:
+                # Partial recovery: preserve newly written records & refresh remaining gap for next backup
+                result = {
+                    **alt,
+                    'records': (result.get('records') or 0) + (alt.get('records') or 0),
+                    'fallback_from': source['id'],
+                }
+                if missing is not None:
+                    remaining = self.methods.pending_days(
+                        source, list(rem_missing), start=base_req.get('start'),
+                        end=base_req.get('end'), fields=request.get('fields'),
+                    )
+                    rem_missing = {
+                        code: sorted(set(days) & set((remaining or {}).get(code, ())))
+                        for code, days in rem_missing.items()
+                    }
+                    rem_missing = {code: days for code, days in rem_missing.items() if days}
+                    if not rem_missing:
+                        return result
+                    base_req['codes'] = sorted(rem_missing)
+                    absent = [d for ds in rem_missing.values() for d in ds]
+                    base_req['start'] = min(absent)
+                    base_req['end'] = max(absent)
+        return result
+
     def run(self, request, *, renew_catalogue=True):
         if self._closed:
             raise RuntimeError("collection is closed")
@@ -545,23 +634,10 @@ class Collect:
         if catalogue and not request.get('codes'):
             request = {**request, 'codes': [row['code'] for row in
                        self.methods.record_rows(self.sources.get(catalogue))]}
-        result = self._run(source, self.methods.prepare_request(source, request),
-                           split=source.get('data_type') != 'quotes')
-        if result.get('outcome') == 'succeeded':
-            return result
-        reason = (' | '.join(str(item.get('error') or '') for item in result.get('failures') or ())
-                  or str(result.get('error') or ''))
-        # A dead provider deserves a second opinion; a market that had nothing
-        # to give does not, and a data-contract error would fail twice the same
-        # way. Only the wire earns the switch.
-        if retry_verdict(reason) != 'retry':
-            return result
-        for backup in self.sources.fallbacks(source['id']):
-            alt = self._run(backup, self.methods.prepare_request(backup, request),
-                            split=backup.get('data_type') != 'quotes')
-            if alt.get('outcome') == 'succeeded':
-                return {**alt, 'fallback_from': source['id']}
-        return result
+        return self._run_with_fallback(
+            source, self.methods.prepare_request(source, request),
+            split=source.get('data_type') != 'quotes',
+        )
 
     @staticmethod
     def _join(packets):
@@ -640,7 +716,8 @@ class Collect:
         if batch:
             yield batch
 
-    def _run(self, source, request, *, starts=None, missing=None, size=25, split=True, market=None):
+    def _run(self, source, request, *, starts=None, missing=None, size=25, split=True, market=None,
+             fallback_from=None):
         source_id = source['id']
         request = {**request, 'source_id': source_id}
         if type(size) is not int or size < 1:
@@ -662,6 +739,7 @@ class Collect:
             self._active.add(source_id)
             job = {'job_id': uuid.uuid4().hex, 'source_id': source_id,
                    'market': market,
+                   **({'fallback_from': fallback_from} if fallback_from else {}),
                    'request': dict(request), 'status': None, 'outcome': None, 'error': None,
                    'started_at': datetime.now().isoformat(), 'finished_at': None,
                    'progress': progress,
@@ -753,6 +831,13 @@ class Collect:
                                 ]}
                         packets.append(packet)
                         job['failures'].extend(failures)
+                        if failures and not job.get('blocked_reason'):
+                            for item in failures:
+                                if blocked := source_block(RuntimeError(str(item.get('error') or ''))):
+                                    job['blocked_reason'] = blocked
+                                    break
+                        if job.get('blocked_reason'):
+                            break
                         if single:
                             if not packet['records'] and not failures and code is not None:
                                 job['empty_codes'].append(code)
@@ -1031,8 +1116,10 @@ class Collect:
             requests.append((source, self.methods.prepare_request(source, request), starts, missing, not market_scope))
         uncovered, uncovered_codes, uncovered_spans = None, set(), []
         for source, request, starts, missing, split in requests:
-            job = self._run(source, request, starts=starts, missing=missing,
-                            size=spec.get('batch_size', 25), split=split, market=market['scope'])
+            job = self._run_with_fallback(
+                source, request, starts=starts, missing=missing,
+                size=spec.get('batch_size', 25), split=split, market=market['scope'],
+            )
             jobs.append(job)
             if missing is not None and uncovered is None:
                 uncovered = 0
@@ -1459,7 +1546,7 @@ class Collect:
                 if field in state and not (startup and field in ('retry_at', 'retry_count')):
                     target[field] = state[field]
             source = registered.get(target['source_id'], {})
-            daily = source.get('data_type') == 'daily' or source.get('method') == 'daily'
+            daily = source.get('data_type') in ('daily', 'daily_factors') or source.get('method') == 'daily'
             source_delay = source.get('delay_seconds')
             if source_delay is None and source.get('method') == 'daily' and 'benchmark' in (source.get('modes') or ()):
                 # BaoStock publishes CN benchmark index closes ~17:30-18:00, after 15:30 retries expire.

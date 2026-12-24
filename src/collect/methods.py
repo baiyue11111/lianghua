@@ -1156,6 +1156,12 @@ class Methods:
                                    types=types or {}, refresh=True)
         return reference
 
+    DAILY_DATA_TYPES = frozenset({'daily', 'daily_factors'})
+
+    @classmethod
+    def _is_daily_source(cls, source: Mapping) -> bool:
+        return source.get('method') == 'daily' or source.get('data_type') in cls.DAILY_DATA_TYPES
+
     @staticmethod
     def _request_items(value, name):
         if isinstance(value, str):
@@ -1256,7 +1262,7 @@ class Methods:
         for name in ("frequency", "price_basis", "adjustment", "fields"):
             if name in frozen_request and name not in result:
                 result[name] = deepcopy(frozen_request[name])
-        if source.get('method') == 'daily' or result.get("data_type") == "daily":
+        if self._is_daily_source(source) or result.get("data_type") in self.DAILY_DATA_TYPES:
             packet_calendar = result.get("calendar")
             stored_name = source.get("calendar")
             stored = None
@@ -1502,7 +1508,7 @@ class Methods:
             return {'dataset': source['dataset_id'], 'start': start, 'end': end,
                     'complete': bool(codes) and not missing and not unknown,
                     'missing': missing, 'unknown': unknown}
-        if (source.get("data_type") != "daily" and source.get('method') != 'daily') or request.get("force") is True:
+        if not self._is_daily_source(source) or request.get("force") is True:
             return None
         symbols = tuple(request.get('codes', ()))
         fields = tuple(request.get('fields') or source.get('fields') or
@@ -1794,7 +1800,7 @@ class Methods:
         # rather than trusting a snapshot from before this publish.
         self._calendar_cache.clear()
         result = self._deliver(source, packet, dry_run=False)
-        daily = source.get('method') == 'daily' or source.get('data_type') == 'daily'
+        daily = self._is_daily_source(source)
         rejected = {item['code'] for item in result['failures']}
         rows = [row for row in packet['records'] if not rejected
                 or (normalize_security_id(row['code']) if daily else row.get('code')) not in rejected]
@@ -1840,7 +1846,7 @@ class Methods:
         if validate_record is not None:
             for row in packet['records']:
                 validate_record(row)
-        if source.get('method') == 'daily' or source.get("data_type") == "daily":
+        if self._is_daily_source(source):
             return self._publish_daily(self._identity(source), source.get("dataset_id"), packet, dry_run=dry_run)
         if source.get('data_type') == 'calendar':
             return self._publish_calendar(source, packet, dry_run=dry_run)
@@ -2057,7 +2063,7 @@ class Methods:
                     'collected_at': None, 'request': {}, 'data_as_of': None, 'scope': {},
                     'records': page, 'raw': raw, 'reviews': [],
                     'records_count': len(rows), 'offset': offset, 'limit': limit, 'total': len(rows)}
-        if source.get('method') == 'daily' or source.get("data_type") == "daily":
+        if self._is_daily_source(source):
             return self.daily_collection_page(source, source["dataset_id"], offset=offset,
                                               limit=limit, **scope)
         if source.get('data_type') == 'calendar':
@@ -2549,7 +2555,7 @@ class Methods:
 
     def check_codes(self, source, request):
         """Split a shared date range into the same coverage records as individual checks."""
-        if source.get('data_type') not in ('market_facts', 'daily') and source.get('method') != 'daily':
+        if source.get('data_type') != 'market_facts' and not self._is_daily_source(source):
             return {code: self.inspect(source, {**request, 'codes': [code]})['coverage']
                     for code in request['codes']}
         coverage = self.inspect(source, request)['coverage']
@@ -2604,7 +2610,7 @@ class Methods:
                     dates = {row['code']: facts[row['reference']]['records'][0]['listing_date']
                              for row in rows if row['reference'] in facts}
             return {keys[code]: day for code, day in dates.items() if code in keys and day}
-        if source.get('method') == 'daily' or source.get('data_type') == 'daily':
+        if self._is_daily_source(source):
             reference = self.data.source(source.get('storage_id', source['id']), 'bars')
             aliases = sorted({value for code in codes for value in
                               (code, normalize_security_id(code), normalize_security_id(code).split('.')[-1])})
@@ -2661,6 +2667,7 @@ class CollectionError(RuntimeError):
 # a per-code failure instead allowed one expired token to fail 5224 securities
 # one at a time before the job was allowed to stop.
 PROXY_TEXT = ('execution capability', 'proxy authentication')
+PROVIDER_BLOCK_TEXT = ('黑名单', 'login failed', 'too many requests', 'http 429', 'status 429')
 
 
 def source_block(error):
@@ -2670,16 +2677,22 @@ def source_block(error):
     from requests.exceptions import HTTPError as RequestsHTTPError, ProxyError
 
     while error is not None:
+        msg_lower = str(error).lower()
         if isinstance(error, gaierror) or 'NameResolutionError' in str(error):
             return 'dns_unavailable'
         if isinstance(error, PermissionError):
             return 'permission_denied'
-        if isinstance(error, ProxyError) or any(text in str(error) for text in PROXY_TEXT):
+        if isinstance(error, ProxyError) or any(text in msg_lower for text in PROXY_TEXT):
             return 'proxy_unavailable'
         if (isinstance(error, HTTPError) and error.code == 401
                 or isinstance(error, RequestsHTTPError) and error.response is not None
                 and error.response.status_code == 401):
             return 'permission_denied'
+        if (isinstance(error, HTTPError) and error.code == 429
+                or isinstance(error, RequestsHTTPError) and error.response is not None
+                and error.response.status_code == 429
+                or any(text in msg_lower for text in PROVIDER_BLOCK_TEXT)):
+            return 'provider_blocked'
         error = error.__cause__
     return None
 
@@ -3455,8 +3468,16 @@ class BaostockDaily:
                          adjustment, self.interval, self.retries, self.retry_delay)
                         for code in non_bj
                     ]
-                    for code, err_code, err_msg, resp_fields, rows in pool.map(_bs_worker_fetch, tasks):
+                    try:
+                        mapped = list(pool.map(_bs_worker_fetch, tasks))
+                    except Exception as pool_err:
+                        self.close_batch_pool()
+                        raise ProviderError(f"login failed: {pool_err}", "pool_login_failed") from pool_err
+                    for code, err_code, err_msg, resp_fields, rows in mapped:
                         if err_code != "0":
+                            if source_block(RuntimeError(str(err_msg or ""))) and not records:
+                                self.close_batch_pool()
+                                raise ProviderError(f"{err_code}: {err_msg}", "provider_blocked")
                             failures.append({"code": code, "error": f"{err_code}: {err_msg}"})
                             continue
                         try:
@@ -5063,6 +5084,146 @@ class IndexMembersImport:
         }
 
 
+class TencentDailyFactors:
+    """Free official Tencent batch quote backup for CN A-share EOD daily_factors.
+
+    Fetches 60 securities per HTTP GET (~0.5s for 1,000 stocks, zero login/ban risk).
+    Strictly Point-In-Time: only emits records whose observed quote date falls within
+    ``[request['start'], request['end']]`` so historical ranges are never fabricated.
+    """
+
+    supports_batch_fetch = True
+    URL = "https://qt.gtimg.cn/q={codes}"
+    BATCH_SIZE = 60
+
+    def __init__(self, config, transport: Callable | None = None):
+        self.config = config
+        self.transport = transport
+
+    @staticmethod
+    def _fetch_text(url: str) -> str:
+        req = URLRequest(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"})
+        with urlopen(req, timeout=15) as resp:
+            return resp.read().decode("gbk", errors="replace")
+
+    @staticmethod
+    def _opt_float(raw: str | None) -> float | None:
+        if raw is None:
+            return None
+        txt = raw.strip()
+        if not txt or txt == "--":
+            return None
+        try:
+            val = float(txt)
+        except ValueError:
+            return None
+        return val if math.isfinite(val) else None
+
+    @classmethod
+    def parse_response(cls, text: str, wanted_by_compact: Mapping[str, str],
+                       start: str, end: str, page_idx: int) -> list[dict]:
+        from core.paper import is_st_name
+        records: list[dict] = []
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not line or "=" not in line or "~" not in line:
+                continue
+            head, _, body = line.partition("=")
+            compact = head.removeprefix("v_").strip().lower()
+            code = wanted_by_compact.get(compact)
+            if not code:
+                continue
+            parts = body.strip().strip(';').strip('"').split("~")
+            if len(parts) < 47:
+                continue
+            stamp = (parts[30] or "").strip()
+            if len(stamp) < 8 or not stamp[:8].isdigit():
+                continue
+            day = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
+            if not (start <= day <= end):
+                continue
+            name = (parts[1] or "").strip()
+            vol = cls._opt_float(parts[6]) or 0.0
+            close_v = cls._opt_float(parts[3]) or 0.0
+            prev_v = cls._opt_float(parts[4]) or 0.0
+            if close_v <= 0 and prev_v <= 0:
+                continue
+            tradestatus = 1.0 if vol > 0 else 0.0
+            is_st = 1.0 if is_st_name(name) else 0.0
+            pct_chg = cls._opt_float(parts[32])
+            turn = cls._opt_float(parts[38])
+            pe_ttm = cls._opt_float(parts[52]) if len(parts) > 52 else None
+            if pe_ttm is None:
+                pe_ttm = cls._opt_float(parts[39])
+            pb_mrq = cls._opt_float(parts[46])
+            row: dict = {
+                "date": day,
+                "code": code,
+                "tradestatus": tradestatus,
+                "isST": is_st,
+                "raw_page": page_idx,
+            }
+            if turn is not None:
+                row["turn"] = turn
+            if pct_chg is not None:
+                row["pctChg"] = pct_chg
+            if pe_ttm is not None:
+                row["peTTM"] = pe_ttm
+            if pb_mrq is not None:
+                row["pbMRQ"] = pb_mrq
+            records.append(row)
+        return records
+
+    def collect(self, request: Mapping) -> dict:
+        from concurrent.futures import ThreadPoolExecutor
+        codes = [normalize_security_id(c) for c in (request.get("codes") or ())]
+        if not codes:
+            raise ValueError("tencent_daily_factors requires non-empty codes")
+        start = str(request["start"])
+        end = str(request["end"])
+        fetch = self.transport or self._fetch_text
+        chunks = [codes[i:i + self.BATCH_SIZE] for i in range(0, len(codes), self.BATCH_SIZE)]
+
+        def _one(batch: list[str]):
+            compact_map = {c.replace(".", "").lower(): c for c in batch}
+            url = self.URL.format(codes=",".join(compact_map))
+            text = fetch(url)
+            return url, compact_map, text
+
+        raw: list[dict] = []
+        records: list[dict] = []
+        failures: list[dict] = []
+        workers = min(4, len(chunks)) if len(chunks) > 1 and self.transport is None else 1
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(lambda b: _one(b), chunks))
+        else:
+            results = [_one(b) for b in chunks]
+
+        for url, compact_map, text in results:
+            page_idx = len(raw)
+            parsed = self.parse_response(text, compact_map, start, end, page_idx)
+            raw.append({
+                "provider": "tencent",
+                "request": {"url": url, "start": start, "end": end, "count": len(compact_map)},
+                "response": {"parsed": len(parsed)},
+            })
+            records.extend(parsed)
+        data_as_of = max((r["date"] for r in records), default=None)
+        return {
+            "request": {**dict(request), "codes": codes, "start": start, "end": end,
+                        "frequency": "daily", "price_basis": "raw", "adjustment": "3"},
+            "frequency": "daily",
+            "price_basis": "raw",
+            "adjustment": "3",
+            "records": records,
+            "raw": raw,
+            "failures": failures,
+            "scope": {"codes": codes, "start": start, "end": end},
+            "data_as_of": data_as_of,
+        }
+
+
 DEFAULT_METHODS = {
     "catalogue": Catalogue,
     "sina_etf_catalogue": SinaEtfCatalogue,
@@ -5072,6 +5233,7 @@ DEFAULT_METHODS = {
     "eastmoney_fundamentals": EastmoneyFundamentals,
     "daily": BaostockDaily,
     "eastmoney_daily": EastmoneyDaily,
+    "tencent_daily_factors": TencentDailyFactors,
     "baostock_calendar": BaostockCalendar,
     "baostock_index_members": BaostockIndexMembers,
     "index_members_import": IndexMembersImport,
