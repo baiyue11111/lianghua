@@ -762,6 +762,70 @@ class DualTrackArenaTest(unittest.TestCase):
             cfg = json.loads((root / rel).read_text(encoding="utf-8"))
             self.assertTrue(_market_excludes_st(cfg))
 
+    def test_resolve_arena_slot_distinguishes_market_filters_and_persists_reconcile_state(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Register arena without ST filter
+            raw_cfg = root / "configs" / "demo.json"
+            raw_cfg.parent.mkdir(parents=True, exist_ok=True)
+            raw_cfg.write_text(json.dumps({
+                "module": "plugins.strategies.demo",
+                "params": {"horizon": 5},
+                "dataset_id": "cn_a",
+                "market": {"scope": "CN_A_SH_SZ"},
+            }), encoding="utf-8")
+            paper.register_arena(
+                root, arena_id="demo", module="plugins.strategies.demo", config_rel="configs/demo.json",
+            )
+            # Resolving the same strategy WITH isST==0 must NOT collide into legacy slot
+            slot, enrolled, tag = paper.resolve_arena_slot(
+                root, arena_id="demo", module="plugins.strategies.demo",
+                params={"horizon": 5}, market_filters=[{"field": "isST", "op": "eq", "value": 0}],
+            )
+            self.assertEqual((slot, enrolled, tag), ("demo_nost", False, "去ST"))
+
+            # Freeze and register challenger -> re-resolving is idempotent
+            frozen = paper.freeze_strategy_config(
+                root, arena_id=slot, module="plugins.strategies.demo",
+                params={"horizon": 5}, market_filters=[{"field": "isST", "op": "eq", "value": 0}],
+            )
+            paper.register_arena(root, arena_id=slot, module="plugins.strategies.demo", config_rel=frozen)
+            slot2, enrolled2, tag2 = paper.resolve_arena_slot(
+                root, arena_id="demo", module="plugins.strategies.demo",
+                params={"horizon": 5}, market_filters=[{"field": "isST", "op": "eq", "value": 0}],
+            )
+            self.assertEqual((slot2, enrolled2, tag2), ("demo_nost", True, None))
+
+            # Reconcile state persistence round-trips cleanly
+            paper.save_reconcile_state(root, {"ok": False, "error": "boom", "arenas_enrolled": []})
+            st = paper.read_reconcile_state(root)
+            self.assertIsNotNone(st)
+            self.assertFalse(st["ok"])
+            self.assertEqual(st["error"], "boom")
+
+    def test_paper_auto_work_reports_partial_status_when_reconcile_fails(self):
+        from unittest import mock
+        from backend import CommandPort
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = mock.MagicMock()
+            data.transaction.return_value.__enter__.return_value = None
+            data.transaction.return_value.__exit__.return_value = False
+            backtests = mock.MagicMock()
+            cmd = CommandPort(root, backtests, data)
+            with (
+                mock.patch.object(cmd, "_latest_dataset_session", return_value="2026-12-24"),
+                mock.patch("core.reconciler.reconcile", side_effect=RuntimeError("synthetic_oom")),
+            ):
+                cmd._paper_auto_work("2026-12-24")
+            self.assertEqual(cmd._paper_job["status"], "partial")
+            self.assertIn("synthetic_oom", cmd._paper_job["error"])
+            state = paper.read_reconcile_state(root)
+            self.assertIsNotNone(state)
+            self.assertFalse(state["ok"])
+            self.assertIn("synthetic_oom", state["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

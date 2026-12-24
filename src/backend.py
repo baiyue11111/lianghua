@@ -605,6 +605,16 @@ class Research:
         TableDef('run_trials', {'run_id': 'VARCHAR', 'position': 'BIGINT',
                                'trial_id': 'VARCHAR', 'extra': 'JSON', 'removed': 'JSON'},
                  ('run_id', 'position'), storage='parquet'),
+        TableDef('run_headers', {
+            'run_id': 'VARCHAR', 'strategy_id': 'VARCHAR', 'module': 'VARCHAR',
+            'status': 'VARCHAR', 'first_at': 'VARCHAR', 'last_at': 'VARCHAR',
+            'steps': 'BIGINT', 'sharpe': 'DOUBLE', 'observations': 'BIGINT',
+            'parameters': 'JSON', 'market': 'JSON', 'metrics': 'JSON',
+            'config_hash': 'VARCHAR', 'data_hash': 'VARCHAR',
+            'execution_hash': 'VARCHAR', 'code_hash': 'VARCHAR',
+            'note': 'VARCHAR', 'limitations': 'JSON',
+            'manifest_sha256': 'VARCHAR', 'metrics_sha256': 'VARCHAR',
+        }, ('run_id',)),
         TableDef('run_failures', {'run_id': 'VARCHAR', 'code': 'VARCHAR',
                                  'detail': 'VARCHAR', 'partial': 'JSON'}, ('run_id',)),
     )
@@ -612,6 +622,7 @@ class Research:
     def __init__(self, data):
         self.data = data
         self._legacy_cache = None
+        self._header_cache: dict[str, dict] = {}
         for table in self.tables:
             data.define(table)
 
@@ -625,7 +636,90 @@ class Research:
                     row[column] = json.loads(row[column])
         return rows
 
-    def write(self, name, rows):
+    @staticmethod
+    def _extract_metrics_dict(raw_metadata) -> dict:
+        if isinstance(raw_metadata, Mapping):
+            m = raw_metadata.get('metrics')
+            return dict(m) if isinstance(m, Mapping) else {}
+        if not isinstance(raw_metadata, str) or not raw_metadata:
+            return {}
+        pos = raw_metadata.find('"metrics":{')
+        if pos >= 0:
+            end_pos = raw_metadata.find('}', pos)
+            if end_pos > pos:
+                try:
+                    parsed = json.loads(raw_metadata[pos + 10:end_pos + 1])
+                    if isinstance(parsed, dict):
+                        return parsed
+                except ValueError:
+                    pass
+        try:
+            decoded = json.loads(raw_metadata)
+            m = decoded.get('metrics') if isinstance(decoded, dict) else None
+            return dict(m) if isinstance(m, Mapping) else {}
+        except ValueError:
+            return {}
+
+    @classmethod
+    def _header_row(cls, row: Mapping) -> dict:
+        from strategy import canonical_strategy_id
+        raw_manifest = row.get('manifest')
+        manifest = json.loads(raw_manifest) if isinstance(raw_manifest, str) else (raw_manifest or {})
+        raw_hashes = row.get('hashes')
+        hashes = json.loads(raw_hashes) if isinstance(raw_hashes, str) else (raw_hashes or {})
+        metrics = cls._extract_metrics_dict(row.get('metadata'))
+        effective = manifest.get('effective_config') if isinstance(manifest, Mapping) else None
+        effective = effective if isinstance(effective, Mapping) else {}
+        market = effective.get('market')
+        market = dict(market) if isinstance(market, Mapping) else {}
+        module = effective.get('module')
+        raw_sid = manifest.get('strategy_id') if isinstance(manifest, Mapping) else None
+        sid = canonical_strategy_id(module, raw_sid or row.get('strategy_id'))
+        params = manifest.get('parameters') if isinstance(manifest, Mapping) else None
+        params = dict(params) if isinstance(params, Mapping) else {}
+        sharpe_raw = metrics.get('sharpe')
+        try:
+            sharpe = float(sharpe_raw) if sharpe_raw is not None else None
+        except (TypeError, ValueError):
+            sharpe = None
+        obs_raw = metrics.get('observations')
+        if obs_raw is None:
+            obs_raw = row.get('steps')
+        try:
+            obs = int(obs_raw) if obs_raw is not None else None
+        except (TypeError, ValueError):
+            obs = None
+        steps_raw = row.get('steps')
+        try:
+            steps = int(steps_raw) if steps_raw is not None else None
+        except (TypeError, ValueError):
+            steps = None
+        lims = manifest.get('limitations') if isinstance(manifest, Mapping) else None
+        return {
+            'run_id': str(row['run_id']),
+            'strategy_id': sid,
+            'module': str(module) if module else None,
+            'status': str((manifest.get('status') if isinstance(manifest, Mapping) else None)
+                          or row.get('status') or 'succeeded'),
+            'first_at': str(row['first_at']) if row.get('first_at') is not None else None,
+            'last_at': str(row['last_at']) if row.get('last_at') is not None else None,
+            'steps': steps,
+            'sharpe': sharpe,
+            'observations': obs,
+            'parameters': params,
+            'market': market,
+            'metrics': metrics,
+            'config_hash': manifest.get('config_hash') if isinstance(manifest, Mapping) else None,
+            'data_hash': manifest.get('data_hash') if isinstance(manifest, Mapping) else None,
+            'execution_hash': manifest.get('execution_hash') if isinstance(manifest, Mapping) else None,
+            'code_hash': manifest.get('code_hash') if isinstance(manifest, Mapping) else None,
+            'note': (manifest.get('note') if isinstance(manifest, Mapping) else None) or '运行结果未经历史资格认定。',
+            'limitations': list(lims) if isinstance(lims, list) else [],
+            'manifest_sha256': hashes.get('manifest') if isinstance(hashes, Mapping) else None,
+            'metrics_sha256': hashes.get('metrics') if isinstance(hashes, Mapping) else None,
+        }
+
+    def write(self, name, rows, *, on_conflict: str = 'reject'):
         import pyarrow as pa
         definition = next(table for table in self.tables if table.name == name)
         if not rows:
@@ -634,7 +728,66 @@ class Research:
                                        separators=(',', ':'), allow_nan=False)
                     if kind == 'JSON' and row[column] is not None else row[column]
                     for column, kind in definition.columns.items()} for row in rows]
-        self.data.write(TableWrite(name, pa.Table.from_pylist(encoded)))
+        self.data.write(TableWrite(name, pa.Table.from_pylist(encoded), on_conflict=on_conflict))
+        if name == 'runs':
+            headers = [self._header_row(row) for row in rows]
+            for h in headers:
+                self._header_cache[h['run_id']] = h
+            self.write('run_headers', headers, on_conflict='skip')
+
+    def _sync_run_headers(self, *, persist: bool = True) -> list[dict]:
+        """Keep the lightweight native DuckDB ``run_headers`` index synced without DuckDB JSON OOM."""
+        all_ids = set(self._ids())
+        indexed_rows = self.rows('run_headers', order=('run_id',))
+        by_id = {row['run_id']: row for row in indexed_rows if row['run_id'] in all_ids}
+        missing = sorted(all_ids - set(by_id))
+        if missing:
+            to_read = [rid for rid in missing if rid not in self._header_cache]
+            if to_read:
+                wanted = set(to_read)
+                parquet_root = getattr(self.data, 'parquet', None)
+                runs_dir = (Path(parquet_root) / 'runs') if parquet_root is not None else None
+                if runs_dir is not None and runs_dir.is_dir():
+                    import pyarrow.parquet as pq
+                    cols = ['run_id', 'strategy_id', 'status', 'first_at', 'last_at',
+                            'steps', 'manifest', 'metadata', 'hashes']
+                    for part in sorted(runs_dir.glob('*.parquet')):
+                        if not wanted:
+                            break
+                        try:
+                            pf = pq.ParquetFile(part)
+                            avail = [c for c in cols if c in pf.schema_arrow.names]
+                            for batch in pf.iter_batches(batch_size=8, columns=avail):
+                                for raw in batch.to_pylist():
+                                    rid = raw.get('run_id')
+                                    if rid in wanted:
+                                        self._header_cache[rid] = self._header_row(raw)
+                                        wanted.discard(rid)
+                        except OSError:
+                            continue
+                # Fallback for staged/non-Parquet runs in small bounded chunks (never 1 giant JSON vector)
+                if wanted:
+                    rem = sorted(wanted)
+                    for off in range(0, len(rem), 4):
+                        chunk = rem[off:off + 4]
+                        raw_rows = self.data.scan(TableQuery(
+                            'runs',
+                            (Filter('run_id', 'in', chunk),),
+                            columns=('run_id', 'strategy_id', 'status', 'first_at', 'last_at',
+                                     'steps', 'manifest', 'metadata', 'hashes'),
+                        )).table.to_pylist()
+                        for raw in raw_rows:
+                            self._header_cache[raw['run_id']] = self._header_row(raw)
+            newly_built = [self._header_cache[rid] for rid in missing if rid in self._header_cache]
+            for h in newly_built:
+                by_id[h['run_id']] = h
+            if persist and newly_built:
+                try:
+                    self.write('run_headers', newly_built, on_conflict='skip')
+                except DataError:
+                    # Inside a readonly transaction: cached in-memory and persisted on next writable call.
+                    pass
+        return [by_id[rid] for rid in sorted(by_id)]
 
     def _ids(self):
         return tuple(self.data.scan(TableQuery('runs', columns=('run_id',))).table.column('run_id').to_pylist())
@@ -684,6 +837,7 @@ class Research:
             WITH manifest AS (
                 SELECT regexp_extract(filename, '([^/]+)/manifest\\.json$', 1) AS id,
                        json_extract_string(effective_config, '$.module') AS module,
+                       json_extract(effective_config, '$.market') AS market,
                        run_id, strategy_id, status, config_hash, data_hash, execution_hash,
                        note, limitations, parameters
                 FROM read_json(?, columns={LEGACY_MANIFEST_COLUMNS},
@@ -718,6 +872,7 @@ class Research:
             # The parameters an attempt ran with, exactly as its document wrote
             # them: a key it declared without a value is still a key it declared.
             "parameters": json.loads(row['parameters']) if row['parameters'] else {},
+            "market": json.loads(row['market']) if row.get('market') else {},
             "code_hash": None, "data_hash": row['data_hash'],
             "execution_hash": row['execution_hash'],
         } for row in rows]
@@ -866,48 +1021,52 @@ class Research:
         value["result"] = self.result(identity) if include_result else None
         return value
 
+    @staticmethod
+    def _summary_from_header(row):
+        return {
+            "id": row['run_id'], "run_id": row['run_id'],
+            "strategy_id": row['strategy_id'],
+            "status": row['status'],
+            "qualification": "unverified", "limitations": row.get('limitations') or [],
+            "metrics": row.get('metrics') or {},
+            "manifest_file": f"lake:runs/{row['run_id']}",
+            "manifest_sha256": row.get('manifest_sha256'),
+            "metrics_sha256": row.get('metrics_sha256'),
+            "module": row.get('module'),
+            "config_hash": row.get('config_hash'),
+            "note": row.get('note') or "运行结果未经历史资格认定。",
+            "parameters": row.get('parameters') or {},
+            "market": row.get('market') or {},
+            "code_hash": row.get('code_hash'), "data_hash": row.get('data_hash'),
+            "execution_hash": row.get('execution_hash'),
+        }
+
     def list(self, *, limit: int = 200, offset: int = 0):
         if type(limit) is not int or type(offset) is not int or limit < 1 or offset < 0:
             raise ValueError('limit must be a positive integer and offset non-negative')
-        # One scan, no query per run. The order is stated because `limit` and
-        # `offset` are meaningless without one: an unordered scan may return the
-        # same row on two pages and skip another entirely.
-        rows = self.rows('runs', order=('run_id',))
-        # The lake and the output directory are two records of the same thing —
-        # attempts — so an index of attempts is their union, ordered by identity
-        # before either is asked to skip a page. Two sources read separately and
-        # then merged is what makes the order true; asking each for a slice and
-        # concatenating would put the same row on two pages or lose it.
-        items = [self._summary(row) for row in rows] + self._legacy_headers()
+        headers = self._sync_run_headers(persist=True)
+        items = [self._summary_from_header(row) for row in headers] + self._legacy_headers()
         items.sort(key=lambda item: item['id'])
         return {"items": items[offset:offset + limit],
                 "total": len(items), "offset": offset, "limit": limit}
 
     def _validation_ledger(self):
-        """Lightweight trial headers: project only needed JSON paths inside DuckDB."""
-        from strategy import canonical_strategy_id
-        lake_rows = self.data.scan(SQLQuery(
-            """SELECT run_id,
-                      COALESCE(json_extract_string(manifest, '$.status'), status) AS status,
-                      json_extract_string(manifest, '$.effective_config.module') AS module,
-                      json_extract_string(manifest, '$.strategy_id') AS strategy_id,
-                      json_extract(manifest, '$.parameters') AS parameters,
-                      TRY_CAST(json_extract_string(metadata, '$.metrics.sharpe') AS DOUBLE) AS sharpe,
-                      TRY_CAST(json_extract_string(metadata, '$.metrics.observations') AS BIGINT) AS observations
-               FROM runs ORDER BY run_id"""
-        )).table.to_pylist()
+        """Lightweight trial headers served from the native DuckDB ``run_headers`` index."""
+        headers = self._sync_run_headers(persist=False)
         items = []
         lake = set()
-        for row in lake_rows:
+        for row in headers:
             run_id = row['run_id']
             lake.add(run_id)
-            params = json.loads(row['parameters']) if row['parameters'] else {}
+            params = row.get('parameters')
+            market = row.get('market')
             items.append({
                 'id': run_id,
-                'strategy_id': canonical_strategy_id(row['module'], row['strategy_id']),
+                'strategy_id': row['strategy_id'],
                 'status': row['status'],
                 'parameters': params if isinstance(params, dict) else {},
-                'metrics': {'sharpe': row['sharpe'], 'observations': row['observations']},
+                'market': market if isinstance(market, dict) else {},
+                'metrics': {'sharpe': row.get('sharpe'), 'observations': row.get('observations')},
             })
         items.extend(self._legacy_headers())
         items.sort(key=lambda item: item['id'])
@@ -1287,9 +1446,14 @@ def build_backend(root: Path) -> Protocol:
     methods = Methods(data)
     sources_port = Collect(sources, methods)
     benchmarks = Benchmarks(data, benchmarks_config)
+    research = Research(data)
+    try:
+        research._sync_run_headers(persist=True)
+    except Exception:
+        pass
     backtests = KernelBacktestPort(
         data, settlement_type, benchmarks,
-        datasets=datasets, research=Research(data),
+        datasets=datasets, research=research,
         holdout=Holdout(project / "data" / "holdout.json", data),
     )
     from radar import Radar
@@ -1301,6 +1465,7 @@ def build_backend(root: Path) -> Protocol:
         ("research", "策略研究 · 回测", "research.runs", backtests.console),
         ("radar", "国家队雷达", "radar.flow", radar.console),
     ))
+    backtests.set_on_complete(commands.schedule_auto_reconcile)
     return Protocol(Modules(backtests, backtests, CollectionPort(sources_port), views, commands, radar))
 
 
@@ -1321,6 +1486,10 @@ class KernelBacktestPort:
         self._jobs_lock = threading.Lock()
         self._latest_job: str | None = None
         self._strategy_count: int | None = None
+        self._on_complete = None
+
+    def set_on_complete(self, callback) -> None:
+        self._on_complete = callback
 
     def handle(self, operation: str, data: JsonValue) -> PortResult | JsonValue:
         if operation == "predict.run":
@@ -1539,6 +1708,13 @@ class KernelBacktestPort:
         with self._jobs_lock:
             job.update(status="succeeded", value=value if background else None,
                        finished_at=datetime.now().isoformat())
+        if (background and search is None
+                and not str(request.run_id).startswith("paper-")
+                and callable(self._on_complete)):
+            try:
+                self._on_complete(request.run_id)
+            except Exception:
+                pass
         return value
 
     def _strategy_total(self):
@@ -1709,6 +1885,9 @@ class CommandPort:
         self._paper_lock = threading.RLock()
         self._paper_thread = None
         self._paper_command = None
+        self._reconcile_lock = threading.Lock()
+        self._reconcile_thread = None
+        self._reconcile_pending = False
         self._paper_quote_cache: tuple[float, tuple[str, ...], dict[str, dict]] = (0.0, (), {})
         self._quote_fetcher = None
         self._recorded = set()
@@ -2252,6 +2431,7 @@ class CommandPort:
             "live": live_brief,
             "arenas": arenas,
             "pending_promotion": live_summary.get("pending_promotion"),
+            "reconcile": paper.read_reconcile_state(self._root),
         }
         target_report["job"] = dict(self._paper_job)
         return target_report
@@ -2320,6 +2500,78 @@ class CommandPort:
             packet = methods.fetch(source, {"codes": [code], "start": day, "end": day})
             methods.publish(source, packet)
 
+    def _record_reconcile_outcome(self, trigger: str, result: dict | None = None, error: str | None = None) -> None:
+        try:
+            payload = {
+                "trigger": trigger,
+                "ok": error is None,
+                "error": error,
+                "action": result.get("action") if isinstance(result, dict) else None,
+                "applied": bool(result.get("applied")) if isinstance(result, dict) else False,
+                "duration_ms": result.get("duration_ms") if isinstance(result, dict) else None,
+                "healthy_count": len(result.get("healthy_candidates") or ()) if isinstance(result, dict) else 0,
+                "arenas_enrolled": list(result.get("arenas_enrolled") or ()) if isinstance(result, dict) else [],
+                "reason": result.get("reason") if isinstance(result, dict) else error,
+            }
+            paper.save_reconcile_state(self._root, payload)
+        except Exception:
+            pass
+
+    def schedule_auto_reconcile(self, trigger_run_id: str = "") -> bool:
+        """Coalesced event-driven reconcile after any non-paper backtest finishes."""
+        if (self._data is None
+                or getattr(self._backtests, "_research", None) is None
+                or not (self._root / "data" / "paper").is_dir()):
+            return False
+        with self._reconcile_lock:
+            self._reconcile_pending = True
+            if self._reconcile_thread is not None and self._reconcile_thread.is_alive():
+                return True
+            self._reconcile_thread = threading.Thread(
+                target=self._reconcile_worker,
+                args=(str(trigger_run_id or "backtest"),),
+                name="lianghua-auto-reconcile",
+                daemon=True,
+            )
+            self._reconcile_thread.start()
+            return True
+
+    def _reconcile_worker(self, trigger: str) -> None:
+        from core.reconciler import reconcile
+        while True:
+            with self._reconcile_lock:
+                if not self._reconcile_pending:
+                    return
+                self._reconcile_pending = False
+            try:
+                with self._paper_lock:
+                    with self._data.transaction(readonly=True):
+                        res = reconcile(
+                            self._root,
+                            self._backtests._research,
+                            self._backtests._benchmarks,
+                            dry_run=False,
+                        )
+                self._record_reconcile_outcome(f"backtest:{trigger}", result=res)
+                if res.get("arenas_enrolled"):
+                    self._record_events([{
+                        "at": datetime.now().isoformat(),
+                        "service": "paper",
+                        "level": "ok",
+                        "label": "自动入池",
+                        "detail": f"回测 {trigger} 触发自动巡检，新纳入模拟实盘：{', '.join(res['arenas_enrolled'])}",
+                    }])
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                self._record_reconcile_outcome(f"backtest:{trigger}", error=err)
+                self._record_events([{
+                    "at": datetime.now().isoformat(),
+                    "service": "paper",
+                    "level": "error",
+                    "label": "自动入池异常",
+                    "detail": err[:500],
+                }])
+
     def _paper_work(self, config: Path, end: str | None, *, ledger_id: str | None = None) -> None:
         with self._paper_lock:
             self._advance_account(config, end, ledger_id=ledger_id)
@@ -2343,14 +2595,17 @@ class CommandPort:
                 if off_hours:
                     try:
                         with self._data.transaction(readonly=True):
-                            reconcile(
+                            res_pre = reconcile(
                                 self._root,
                                 self._backtests._research,
                                 self._backtests._benchmarks,
                                 dry_run=False,
                             )
+                        self._record_reconcile_outcome("paper_auto_pre", result=res_pre)
                     except Exception as exc:
-                        errors["reconcile_pre"] = f"{type(exc).__name__}: {exc}"
+                        err_pre = f"{type(exc).__name__}: {exc}"
+                        errors["reconcile_pre"] = err_pre
+                        self._record_reconcile_outcome("paper_auto_pre", error=err_pre)
 
                 # 2. Advance Real Live ledger (standby pure cash OR active promoted strategy)
                 live_book = paper.report(self._root, ledger_id="live")
@@ -2389,22 +2644,33 @@ class CommandPort:
                 if off_hours:
                     try:
                         with self._data.transaction(readonly=True):
-                            reconcile(
+                            res_post = reconcile(
                                 self._root,
                                 self._backtests._research,
                                 self._backtests._benchmarks,
                                 dry_run=False,
                             )
+                        self._record_reconcile_outcome("paper_auto_post", result=res_post)
                     except Exception as exc:
-                        errors["reconcile_post"] = f"{type(exc).__name__}: {exc}"
+                        err_post = f"{type(exc).__name__}: {exc}"
+                        errors["reconcile_post"] = err_post
+                        self._record_reconcile_outcome("paper_auto_post", error=err_post)
 
             err_summary = "; ".join(f"{k}: {v}" for k, v in errors.items()) if errors else None
             self._paper_job.update(
-                status="succeeded" if not errors else "succeeded",
+                status="succeeded" if not errors else "partial",
                 error=err_summary,
                 errors=errors,
                 finished_at=datetime.now().isoformat(),
             )
+            if errors:
+                self._record_events([{
+                    "at": datetime.now().isoformat(),
+                    "service": "paper",
+                    "level": "error",
+                    "label": "模拟实盘自动巡检异常",
+                    "detail": (err_summary or "")[:500],
+                }])
         except BaseException as error:  # noqa: BLE001
             self._paper_job.update(
                 status="failed",
@@ -2739,15 +3005,21 @@ class CommandPort:
             dry_run = payload.get("dry_run", True) is not False
             allocator_id = str(payload.get("allocator") or "inverse_vol")
             max_pillars = int(payload.get("max_pillars") or 4)
-            with self._data.transaction(readonly=True):
-                result = reconcile(
-                    self._root,
-                    self._backtests._research,
-                    self._backtests._benchmarks,
-                    dry_run=dry_run,
-                    allocator_id=allocator_id,
-                    max_pillars=max_pillars,
-                )
+            try:
+                with self._data.transaction(readonly=True):
+                    result = reconcile(
+                        self._root,
+                        self._backtests._research,
+                        self._backtests._benchmarks,
+                        dry_run=dry_run,
+                        allocator_id=allocator_id,
+                        max_pillars=max_pillars,
+                    )
+                if not dry_run:
+                    self._record_reconcile_outcome("manual_reconcile", result=result)
+            except Exception as exc:
+                self._record_reconcile_outcome("manual_reconcile", error=f"{type(exc).__name__}: {exc}")
+                raise
             return PortResult("resource", "lianghua:paper-reconcile",
                               "urn:lianghua:ui:output:paper.reconcile:v1", result)
         if operation == "paper.selection":
@@ -2958,6 +3230,8 @@ class CommandPort:
                                   "result": {key:item for key,item in value.items()
                                              if key not in {'trace','trades'}}})
             value = {"run_id": batch_id, "intervals": completed}
+            if not str(batch_id).startswith("paper-"):
+                self.schedule_auto_reconcile(batch_id)
             return PortResult(
                 "resource", "lianghua:cli-backtest",
                 "urn:lianghua:ui:output:cli.backtest:v1", value,

@@ -44,6 +44,33 @@ def _is_clean_strategy(strategy_id: str) -> tuple[bool, str]:
     return True, "AST 静态门禁通过"
 
 
+_LEGACY_RETURNS_CACHE: dict[tuple[str, int], tuple[list[str], np.ndarray]] = {}
+
+
+def _extract_legacy_equity_file(path: Path) -> list[dict]:
+    """Extract only the ``"equity":[...]`` array from a legacy result.json via zero-copy mmap."""
+    import mmap
+    size = path.stat().st_size
+    if size <= 0:
+        return []
+    with path.open("rb") as fh:
+        with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            for marker in (b'"equity":[', b'"equity": ['):
+                pos = mm.find(marker)
+                if pos >= 0:
+                    arr_start = mm.find(b"[", pos)
+                    end = mm.find(b"]", arr_start)
+                    if arr_start >= 0 and end > arr_start:
+                        try:
+                            parsed = json.loads(mm[arr_start:end + 1].decode("utf-8"))
+                            if isinstance(parsed, list):
+                                return parsed
+                        except (ValueError, UnicodeDecodeError):
+                            pass
+            doc = json.loads(mm[:].decode("utf-8"))
+    return doc.get("equity") or [] if isinstance(doc, dict) else []
+
+
 def _load_returns(research, run_id: str, lake_ids: set[str], root: Path):
     if run_id in lake_ids:
         batch = research._equity_series_batch([run_id])
@@ -52,23 +79,75 @@ def _load_returns(research, run_id: str, lake_ids: set[str], root: Path):
     if not legacy_file.is_file():
         return [], np.empty(0, dtype=float)
     try:
-        doc = json.loads(legacy_file.read_text(encoding="utf-8"))
+        key = (str(legacy_file), legacy_file.stat().st_mtime_ns)
+        cached = _LEGACY_RETURNS_CACHE.get(key)
+        if cached is not None:
+            return cached
+        equity = _extract_legacy_equity_file(legacy_file)
+        res = returns_from_equity(equity)
+        if len(_LEGACY_RETURNS_CACHE) >= 256:
+            _LEGACY_RETURNS_CACHE.clear()
+        _LEGACY_RETURNS_CACHE[key] = res
+        return res
     except (OSError, ValueError):
         return [], np.empty(0, dtype=float)
-    return returns_from_equity(doc.get("equity") or [])
 
 
-def _benchmark_return(benchmarks, start: str, end: str) -> float | None:
+def _load_benchmark_points(benchmarks) -> list[tuple[str, float]] | None:
+    """Fetch full FX-converted Nasdaq CNY chart series once (resilient to short FX lag)."""
     if benchmarks is None:
         return None
     try:
-        series = benchmarks.series("nasdaq_composite_total_cny", start, end)
+        series = benchmarks.series("nasdaq_composite_total_cny")
     except Exception:
         return None
-    pts = [float(p["close"]) for p in (series.get("points") or []) if p.get("close") and p["close"] > 0]
+    pts = [
+        (str(p["at"])[:10], float(p["close"]))
+        for p in (series.get("points") or [])
+        if p.get("at") and p.get("close") and float(p["close"]) > 0
+    ]
+    return pts if len(pts) >= 2 else None
+
+
+def _benchmark_stats(
+    benchmarks,
+    start: str,
+    end: str,
+    *,
+    cached_points: list[tuple[str, float]] | None = None,
+) -> dict | None:
+    """Return total_return, sharpe, and max_drawdown of Nasdaq CNY over [start, end]."""
+    pts: list[tuple[str, float]] = []
+    if cached_points is not None:
+        pts = [p for p in cached_points if start <= p[0] <= end]
+    elif benchmarks is not None:
+        try:
+            series = benchmarks.series("nasdaq_composite_total_cny", start, end)
+            pts = [
+                (str(p["at"])[:10], float(p["close"]))
+                for p in (series.get("points") or [])
+                if p.get("at") and p.get("close") and float(p["close"]) > 0
+            ]
+        except Exception:
+            full = _load_benchmark_points(benchmarks)
+            if full:
+                pts = [p for p in full if start <= p[0] <= end]
     if len(pts) < 2:
         return None
-    return pts[-1] / pts[0] - 1.0
+    closes = np.asarray([c for _, c in pts], dtype=float)
+    rets = closes[1:] / closes[:-1] - 1.0
+    m = _metrics(rets)
+    return {
+        "total_return": float(closes[-1] / closes[0] - 1.0),
+        "sharpe": m.get("sharpe"),
+        "max_drawdown": m.get("max_drawdown"),
+        "span": [pts[0][0], pts[-1][0]],
+    }
+
+
+def _benchmark_return(benchmarks, start: str, end: str) -> float | None:
+    stats = _benchmark_stats(benchmarks, start, end)
+    return None if stats is None else stats["total_return"]
 
 
 def _sharpe(vec: np.ndarray) -> float:
@@ -244,8 +323,10 @@ def evaluate_walk_forward_series(
     benchmarks=None,
     *,
     stitched_intervals: int = 1,
+    cached_benchmark_points: list[tuple[str, float]] | None = None,
+    include_series: bool = False,
 ) -> dict | None:
-    """True multi-fold rolling Walk-Forward OOS evaluator (Pardo WFE) shared by UI gates."""
+    """True multi-fold rolling Walk-Forward OOS evaluator (Pardo WFE) shared by UI & reconciler."""
     n = len(dates)
     eff_is = 504 if n >= 2000 else 252
     eff_oos = 126 if n >= 2000 else 63
@@ -269,12 +350,24 @@ def evaluate_walk_forward_series(
     oos_ret = np.concatenate(oos_chunks)
     sm = _metrics(oos_ret)
     oos_sr = sm["sharpe"] or 0.0
+    oos_mdd = sm["max_drawdown"]
     mean_is_sr = float(np.mean(is_sharpes)) if is_sharpes else 0.0
     wfe = (oos_sr / mean_is_sr) if mean_is_sr > 1e-6 else 0.0
-    ndq_oos = _benchmark_return(benchmarks, oos_dates[0], oos_dates[-1])
-    beats = ndq_oos is None or sm["total_return"] > ndq_oos
+    bench_stats = _benchmark_stats(
+        benchmarks, oos_dates[0], oos_dates[-1], cached_points=cached_benchmark_points,
+    )
+    ndq_oos = None if bench_stats is None else bench_stats["total_return"]
+    ndq_sr = None if bench_stats is None else bench_stats.get("sharpe")
+    ndq_mdd = None if bench_stats is None else bench_stats.get("max_drawdown")
+    beats_raw = ndq_oos is None or sm["total_return"] > ndq_oos
+    beats_risk_adj = bool(
+        ndq_sr is not None and ndq_mdd is not None and oos_mdd is not None
+        and oos_sr >= float(ndq_sr) + 0.10
+        and float(oos_mdd) >= float(ndq_mdd)
+    )
+    beats = beats_raw or beats_risk_adj
     passed = bool(mean_is_sr > 0.30 and wfe >= 0.50 and oos_sr > 0.80)
-    return {
+    out = {
         "span": [oos_dates[0], oos_dates[-1]],
         "folds": len(oos_chunks),
         "is_window": eff_is,
@@ -286,14 +379,43 @@ def evaluate_walk_forward_series(
         "wfe": round(wfe, 4),
         "oos_return": sm["total_return"],
         "oos_cagr": sm["cagr"],
-        "oos_max_drawdown": sm["max_drawdown"],
+        "oos_max_drawdown": oos_mdd,
         "nasdaq_oos": ndq_oos,
+        "nasdaq_sharpe": None if ndq_sr is None else round(float(ndq_sr), 3),
+        "nasdaq_max_drawdown": ndq_mdd,
         "beats_nasdaq": beats,
+        "beats_nasdaq_raw": beats_raw,
+        "beats_nasdaq_risk_adj": beats_risk_adj,
         "passed": passed,
     }
+    if include_series:
+        out["oos_metrics"] = sm
+        out["oos_dates"] = oos_dates
+        out["oos_returns"] = oos_ret
+    return out
 
 
-def _arena_slug_and_label(module: str, params: dict | None) -> tuple[str, str]:
+def _has_cherry_picked_codes(market: dict | None) -> bool:
+    if not isinstance(market, dict):
+        return False
+    codes = market.get("codes")
+    return isinstance(codes, (list, tuple)) and len(codes) > 0
+
+
+def _market_contract_parts(market: dict | None) -> tuple[list[dict], str | None, str]:
+    m = market if isinstance(market, dict) else {}
+    filters = [dict(f) for f in (m.get("filters") or ()) if isinstance(f, dict) and f.get("field")]
+    filters.sort(key=lambda f: (str(f.get("field")), str(f.get("op") or "").lower(), json.dumps(f.get("value"), sort_keys=True, default=str)))
+    idx = str(m["index"]) if m.get("index") else None
+    sig = json.dumps({"index": idx, "filters": filters}, sort_keys=True, ensure_ascii=False, default=str)
+    return filters, idx, sig
+
+
+def _arena_slug_and_label(
+    module: str,
+    params: dict | None,
+    market_filters: list[dict] | None = None,
+) -> tuple[str, str]:
     short = module.rsplit(".", 1)[-1]
     clean_params = dict(params or {})
     if short == "multi_factor" and clean_params:
@@ -361,23 +483,26 @@ def reconcile(
             champion_issues.append(f"{mod.split('.')[-1]}：{msg}")
     champion_healthy = len(champion_issues) == 0
 
-    # 2. Group archived runs by (strategy_id, canonical_params) to stitch multi-interval batches
+    # 2. Group archived runs by (strategy_id, canonical_params, market_contract) to stitch multi-interval batches
     items, lake_ids = research._validation_ledger()
-    param_groups: dict[tuple[str, str], list[dict]] = {}
+    param_groups: dict[tuple[str, str, str], list[dict]] = {}
     for item in items:
         rid = str(item["id"])
         metrics = item.get("metrics") or {}
         obs = metrics.get("observations") or 0
         sr = metrics.get("sharpe")
-        if rid.startswith("paper-") or item.get("status") != "succeeded" or sr is None or obs < 200:
+        market = item.get("market") if isinstance(item.get("market"), dict) else {}
+        if (rid.startswith("paper-") or item.get("status") != "succeeded" or sr is None or obs < 200
+                or _has_cherry_picked_codes(market)):
             continue
         pkey = json.dumps(item.get("parameters") or {}, sort_keys=True, ensure_ascii=False, default=str)
-        param_groups.setdefault((item["strategy_id"], pkey), []).append(item)
+        _, _, msig = _market_contract_parts(market)
+        param_groups.setdefault((item["strategy_id"], pkey, msig), []).append(item)
 
-    # Keep the widest stitched batch per (strategy_id, distinct preset bucket)
-    best_group_by_key: dict[str, tuple[tuple[int, int, float], str, dict, list[dict]]] = {}
+    # Keep the strongest stitched batch per (strategy preset bucket, market contract)
+    best_group_by_key: dict[tuple[str, str], tuple[tuple[int, float, int], str, dict, list[dict], str | None, list[dict]]] = {}
     clean_cache: dict[str, bool] = {}
-    for (sid, _pkey), group in param_groups.items():
+    for (sid, _pkey, msig), group in param_groups.items():
         if sid.rsplit(".", 1)[-1].startswith("exp_"):
             continue
         if sid not in clean_cache:
@@ -402,19 +527,26 @@ def reconcile(
         if est_obs < min_obs:
             continue
         mean_sr = float(np.mean([x["metrics"]["sharpe"] for x in best_batch]))
-        rank_key = (1 if est_obs >= 2500 else (1 if est_obs >= 1000 else 0), est_obs, mean_sr)
+        # Prefer full-history/multi-year tier (>=1000d) then higher Sharpe so a better config wins over a stale longer one.
+        tier = 2 if est_obs >= 2000 else (1 if est_obs >= 1000 else 0)
+        rank_key = (tier, mean_sr, est_obs)
         params = dict(best_batch[0].get("parameters") or {})
-        bucket_key = _arena_slug_and_label(sid, params)[0] if sid.rsplit(".", 1)[-1] == "multi_factor" else sid
+        market = best_batch[0].get("market") if isinstance(best_batch[0].get("market"), dict) else {}
+        mfilters, mindex, _ = _market_contract_parts(market)
+        base_bucket = _arena_slug_and_label(sid, params, mfilters)[0] if sid.rsplit(".", 1)[-1] == "multi_factor" else sid
+        bucket_key = (base_bucket, msig)
         prev = best_group_by_key.get(bucket_key)
         if prev is None or rank_key > prev[0]:
-            best_group_by_key[bucket_key] = (rank_key, sid, params, best_batch)
+            best_group_by_key[bucket_key] = (rank_key, sid, params, mfilters, mindex, best_batch)
 
     # Batch-fetch all lake equity series in a single DuckDB scan
-    all_lake_ids = [r["id"] for _, _, _, batch in best_group_by_key.values() for r in batch if r["id"] in lake_ids]
+    all_lake_ids = [r["id"] for _, _, _, _, _, batch in best_group_by_key.values() for r in batch if r["id"] in lake_ids]
     lake_series = research._equity_series_batch(all_lake_ids) if all_lake_ids else {}
 
     loaded = []
-    for _bucket, (_rk, sid, params, batch) in sorted(best_group_by_key.items(), key=lambda kv: (-kv[1][0][1], -kv[1][0][2])):
+    for _bucket, (_rk, sid, params, mfilters, mindex, batch) in sorted(
+        best_group_by_key.items(), key=lambda kv: (-kv[1][0][0], -kv[1][0][1], -kv[1][0][2]),
+    ):
         merged: dict[str, float] = {}
         for r in batch:
             rid = r["id"]
@@ -427,7 +559,7 @@ def reconcile(
         if len(merged) >= min_obs:
             dates = sorted(merged.keys())
             rets = np.asarray([merged[d] for d in dates], dtype=float)
-            loaded.append((sid, batch, dates, rets, merged, params))
+            loaded.append((sid, batch, dates, rets, merged, params, mfilters, mindex))
 
     if not loaded:
         return {
@@ -442,14 +574,59 @@ def reconcile(
     # Dynamic recency cutoff: within 180 calendar days of the freshest archived data in the store
     latest_day = max(entry[2][-1] for entry in loaded)
     cutoff = (date.fromisoformat(latest_day) - timedelta(days=180)).isoformat()
-    fresh = [entry for entry in loaded if entry[2][-1] >= cutoff] or loaded
+    fresh_all = [entry for entry in loaded if entry[2][-1] >= cutoff] or loaded
 
-    # Prefer full bull/bear cycle strategies (>= 2000 trading days) when at least 3 exist
-    full_cycle = [entry for entry in fresh if len(entry[2]) >= 2000]
-    if len(full_cycle) >= 3:
-        fresh = full_cycle
+    # Single benchmark fetch shared across every candidate & portfolio-blend check
+    cached_bench_pts = _load_benchmark_points(benchmarks)
 
-    # Align on the common calendar shared by fresh clean candidates
+    # Evaluate every recent AST-clean candidate independently with the SINGLE unified multi-fold
+    # evaluate_walk_forward_series() (no unrelated stale strategy can truncate another's history).
+    best_single = None
+    healthy_candidates: list[dict] = []
+    for idx, entry in enumerate(fresh_all):
+        sid, batch, dates, rets, _merged, params, mfilters, mindex = entry
+        if sid.rsplit(".", 1)[-1].startswith("exp_"):
+            continue
+        wf_one = evaluate_walk_forward_series(
+            dates, rets, benchmarks,
+            stitched_intervals=len(batch),
+            cached_benchmark_points=cached_bench_pts,
+            include_series=True,
+        )
+        if wf_one is None or wf_one["folds"] < 4:
+            continue
+        s_sr = float(wf_one["oos_sharpe"])
+        s_mdd = wf_one["oos_max_drawdown"]
+        s_mdd_ok = s_mdd is None or float(s_mdd) >= -0.35
+        s_ok = bool(wf_one["passed"] and wf_one["beats_nasdaq"] and s_mdd_ok)
+        if s_ok:
+            slug, label = _arena_slug_and_label(sid, params, mfilters)
+            cand = {
+                "idx": idx,
+                "arena_id": slug,
+                "label": label,
+                "module": sid,
+                "params": params,
+                "market_filters": mfilters,
+                "market_index": mindex,
+                "metrics": wf_one["oos_metrics"],
+                "sharpe": round(s_sr, 3),
+                "wfe": wf_one["wfe"],
+                "is_sharpe": wf_one["is_sharpe"],
+                "stab": stability(wf_one["oos_dates"], wf_one["oos_returns"]),
+                "beats": wf_one["beats_nasdaq"],
+                "span": wf_one["span"],
+                "observations": wf_one["observations"],
+                "folds": wf_one["folds"],
+            }
+            healthy_candidates.append(cand)
+            if best_single is None or (s_sr, wf_one["observations"]) > (best_single["sharpe"], best_single["observations"]):
+                best_single = cand
+    healthy_candidates.sort(key=lambda c: (-c["sharpe"], -(c["metrics"].get("total_return") or 0.0)))
+
+    # Align a clean cross-strategy pool for multi-strategy portfolio-blend comparison
+    full_cycle = [entry for entry in fresh_all if len(entry[2]) >= 2000]
+    fresh = full_cycle if len(full_cycle) >= 3 else fresh_all
     common_dates = sorted(set.intersection(*(set(entry[4].keys()) for entry in fresh)))
     eff_is = is_window if is_window is not None else (504 if len(common_dates) >= 2000 else 252)
     eff_oos = oos_window if oos_window is not None else (126 if len(common_dates) >= 2000 else 63)
@@ -477,49 +654,11 @@ def reconcile(
     oos_ret = wf["oos_returns"]
     m = wf["oos_metrics"]
     stab = stability(oos_dates, oos_ret)
-    ndq_oos = _benchmark_return(benchmarks, oos_dates[0], oos_dates[-1])
+    bench_pool = _benchmark_stats(benchmarks, oos_dates[0], oos_dates[-1], cached_points=cached_bench_pts)
+    ndq_oos = None if bench_pool is None else bench_pool["total_return"]
     beats_oos = ndq_oos is None or m["total_return"] > ndq_oos
-
-    # Evaluate every AST-clean candidate on the exact same OOS window and collect ALL healthy ones
     oos_set = set(oos_dates)
     oos_mask = np.asarray([d in oos_set for d in common_dates], dtype=bool)
-    is_mask = ~oos_mask
-    best_single = None
-    healthy_candidates: list[dict] = []
-    for idx, entry in enumerate(fresh):
-        short_mod = entry[0].rsplit(".", 1)[-1]
-        if short_mod.startswith("exp_"):
-            continue
-        s_oos = matrix[oos_mask, idx]
-        s_is = matrix[is_mask, idx]
-        sm = _metrics(s_oos)
-        s_sr = sm["sharpe"] or 0.0
-        s_mdd = sm.get("max_drawdown")
-        s_is_sr = _sharpe(s_is) if int(is_mask.sum()) >= 60 else s_sr
-        s_wfe = (s_sr / s_is_sr) if s_is_sr > 1e-6 else 0.0
-        s_beats = ndq_oos is None or sm["total_return"] > ndq_oos
-        s_mdd_ok = s_mdd is None or float(s_mdd) >= -0.35
-        s_ok = s_beats and s_mdd_ok and s_is_sr > 0.30 and s_wfe >= 0.50 and s_sr > 0.80
-        if s_ok:
-            slug, label = _arena_slug_and_label(entry[0], entry[5])
-            cand = {
-                "idx": idx,
-                "arena_id": slug,
-                "label": label,
-                "module": entry[0],
-                "params": entry[5],
-                "metrics": sm,
-                "sharpe": round(s_sr, 3),
-                "wfe": round(s_wfe, 4),
-                "is_sharpe": round(s_is_sr, 3),
-                "stab": stability(oos_dates, s_oos),
-                "beats": s_beats,
-                "span": [oos_dates[0], oos_dates[-1]],
-            }
-            healthy_candidates.append(cand)
-            if best_single is None or s_sr > best_single["sharpe"]:
-                best_single = cand
-    healthy_candidates.sort(key=lambda c: (-c["sharpe"], -(c["metrics"].get("total_return") or 0.0)))
 
     blend_sr = m["sharpe"] or 0.0
     blend_ok = beats_oos and wf["wfe"] >= 0.50 and blend_sr > 0.80
@@ -534,6 +673,9 @@ def reconcile(
         eff_alloc_name = "单策略胜出（免弱策略稀释）"
         challenger_strategies = [{"module": best_single["module"], "weight": 1.0, "weight_source": "single"}]
         eff_turnover = 0.0
+        eff_span = best_single["span"]
+        eff_obs = best_single["observations"]
+        eff_folds = best_single["folds"]
     else:
         eff_wfe = wf["wfe"]
         eff_is_sr = wf["mean_is_sharpe"]
@@ -547,18 +689,21 @@ def reconcile(
             for pos, idx in enumerate(wf["live_indices"])
         ]
         eff_turnover = wf["avg_annual_turnover"]
+        eff_span = [oos_dates[0], oos_dates[-1]]
+        eff_obs = len(oos_dates)
+        eff_folds = wf["folds"]
 
     challenger_info = {
         "allocator": "single" if use_single else allocator_id,
         "allocator_name": eff_alloc_name,
-        "span": [oos_dates[0], oos_dates[-1]],
-        "observations": len(oos_dates),
-        "folds": wf["folds"],
+        "span": eff_span,
+        "observations": eff_obs,
+        "folds": eff_folds,
         "is_window": wf["is_window"],
         "oos_window": wf["oos_window"],
         "wfe": eff_wfe,
         "mean_is_sharpe": eff_is_sr,
-        "pool_size": len(fresh),
+        "pool_size": len(fresh_all),
         "strategies": challenger_strategies,
         "metrics": m,
         "positive_years": f"{stab['positive_years']}/{len(stab['years'])}",
@@ -589,11 +734,13 @@ def reconcile(
     if not dry_run:
         paper.ensure_dual_track(root)
         for cand in healthy_candidates[:max_arenas]:
-            cfg_rel = paper.freeze_strategy_config(
+            resolved_slug, already_enrolled, challenger_tag = paper.resolve_arena_slot(
                 root,
                 arena_id=cand["arena_id"],
                 module=cand["module"],
                 params=cand["params"] or None,
+                market_filters=cand.get("market_filters"),
+                market_index=cand.get("market_index"),
             )
             bt_meta = {
                 "oos_sharpe": cand["sharpe"],
@@ -603,15 +750,37 @@ def reconcile(
                 "oos_max_drawdown": cand["metrics"].get("max_drawdown"),
                 "span": cand["span"],
             }
-            enrolled = paper.register_arena(
-                root,
-                arena_id=cand["arena_id"],
-                module=cand["module"],
-                config_rel=cfg_rel,
-                label=cand["label"],
-                backtest_meta=bt_meta,
-                reason="auto_walk_forward",
-            )
+            if already_enrolled:
+                existing_doc = paper._read(root, paper.arena_ledger_id(resolved_slug))
+                cfg_rel = (existing_doc or {}).get("config") or ""
+                enrolled = paper.register_arena(
+                    root,
+                    arena_id=resolved_slug,
+                    module=cand["module"],
+                    config_rel=cfg_rel,
+                    label=cand["label"],
+                    backtest_meta=bt_meta,
+                    reason="auto_walk_forward",
+                )
+            else:
+                cfg_rel = paper.freeze_strategy_config(
+                    root,
+                    arena_id=resolved_slug,
+                    module=cand["module"],
+                    params=cand["params"] or None,
+                    market_filters=cand.get("market_filters"),
+                    market_index=cand.get("market_index"),
+                )
+                label = f"{cand['label']} · {challenger_tag}" if challenger_tag else cand["label"]
+                enrolled = paper.register_arena(
+                    root,
+                    arena_id=resolved_slug,
+                    module=cand["module"],
+                    config_rel=cfg_rel,
+                    label=label,
+                    backtest_meta=bt_meta,
+                    reason="auto_walk_forward",
+                )
             if enrolled.get("created"):
                 arenas_enrolled.append(enrolled["arena_id"])
                 applied = True

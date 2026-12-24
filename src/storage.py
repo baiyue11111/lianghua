@@ -939,7 +939,7 @@ class DataStore:
             path = self.parquet / name / ('part-' + uuid4().hex + '.parquet')
             connection.execute(
                 f'COPY (SELECT {projection} FROM read_parquet([{", ".join(map(literal, small))}],'
-                f' union_by_name=true)) TO {literal(path)} (FORMAT PARQUET, COMPRESSION ZSTD)')
+                f" union_by_name=true)) TO {literal(path)} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE_BYTES '16MB')")
             self._local.written.append(path)
             durable(path)
             durable_directory(path.parent)

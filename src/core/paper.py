@@ -23,6 +23,7 @@ LEDGER = Path("data") / "paper" / "ledger.json"
 LIVE_LEDGER = Path("data") / "paper" / "live.json"
 ARENA_DIR = Path("data") / "paper" / "arenas"
 FROZEN_CONFIG_DIR = Path("data") / "paper" / "configs"
+RECONCILE_STATE = Path("data") / "paper" / "reconcile_state.json"
 
 _ST_NAME_RE = re.compile(r"(?:^s?\*?(?:st|pt)|^退市|退$)", re.IGNORECASE)
 _ARENA_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
@@ -1414,7 +1415,7 @@ def graduation_schedule(rebalance_days: int) -> dict:
     }
 
 
-def _read_config_params(root: Path | None, config_rel: str | None) -> dict:
+def _read_config_doc(root: Path | None, config_rel: str | None) -> dict:
     if not root or not config_rel:
         return {}
     cfg = Path(root) / config_rel
@@ -1422,9 +1423,88 @@ def _read_config_params(root: Path | None, config_rel: str | None) -> dict:
         return {}
     try:
         doc = json.loads(cfg.read_text(encoding="utf-8"))
-        return dict(doc.get("params") or {}) if isinstance(doc, dict) else {}
+        return dict(doc) if isinstance(doc, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _read_config_params(root: Path | None, config_rel: str | None) -> dict:
+    doc = _read_config_doc(root, config_rel)
+    return dict(doc.get("params") or {}) if isinstance(doc.get("params"), dict) else {}
+
+
+def _canonical_market_contract(market: dict | None) -> dict:
+    m = dict(market or {}) if isinstance(market, dict) else {}
+    raw_filters = m.get("filters") or ()
+    norm_filters = []
+    for item in raw_filters:
+        if isinstance(item, dict) and item.get("field"):
+            norm_filters.append({
+                "field": str(item["field"]),
+                "op": str(item.get("op") or "").lower(),
+                "value": item.get("value"),
+            })
+    norm_filters.sort(key=lambda f: (f["field"], f["op"], json.dumps(f["value"], sort_keys=True, default=str)))
+    out: dict = {}
+    if m.get("scope"):
+        out["scope"] = str(m["scope"])
+    if m.get("index"):
+        out["index"] = str(m["index"])
+    if norm_filters:
+        out["filters"] = norm_filters
+    return out
+
+
+def _effective_cn_a_filters(market_filters: list[dict] | None, *, default_exclude_st: bool = True) -> list[dict]:
+    filters = [dict(f) for f in (market_filters or ()) if isinstance(f, dict) and f.get("field")]
+    if default_exclude_st and not any(f.get("field") == "isST" for f in filters):
+        filters.append({"field": "isST", "op": "eq", "value": 0})
+    return filters
+
+
+def _config_excludes_st(doc: dict | None) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    market = doc.get("market")
+    if not isinstance(market, dict):
+        return False
+    for f in market.get("filters") or ():
+        if not isinstance(f, dict) or str(f.get("field") or "") != "isST":
+            continue
+        op = str(f.get("op") or "").lower()
+        try:
+            num = float(f.get("value"))
+        except (TypeError, ValueError):
+            continue
+        if (op in ("eq", "le") and num == 0.0) or (op in ("lt", "ne") and num == 1.0):
+            return True
+    return False
+
+
+def save_reconcile_state(root: Path, state: dict) -> None:
+    """Persist lightweight last-reconcile status (<2 KB) for UI/Control Room visibility."""
+    target = Path(root) / RECONCILE_STATE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {**dict(state), "updated_at": datetime.now(timezone.utc).isoformat()}
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.flush()
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def read_reconcile_state(root: Path) -> dict | None:
+    target = Path(root) / RECONCILE_STATE
+    if not target.is_file():
+        return None
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def detect_rebalance_days(document: dict, root: Path | None = None) -> tuple[int, int, int | None]:
@@ -1597,6 +1677,8 @@ def freeze_strategy_config(
     arena_id: str,
     module: str,
     params: dict | None = None,
+    market_filters: list[dict] | None = None,
+    market_index: str | None = None,
     template_config: str | None = None,
     initial_cash: float = 1_000_000.0,
 ) -> str:
@@ -1629,13 +1711,16 @@ def freeze_strategy_config(
     doc["module"] = module
     doc["accounting"] = "account"
     doc["initial_cash"] = str(int(initial_cash)) if float(initial_cash).is_integer() else str(initial_cash)
-    # Default compliance gate for CN A-share arenas: exclude ST stocks via standard market.filters contract
+    # Preserve explicit market contract & apply default compliance gate for CN A-share arenas.
     market = dict(doc.get("market") or {})
-    if str(doc.get("dataset_id") or "") == "cn_a" or str(market.get("scope") or "").startswith("CN_A"):
-        filters = list(market.get("filters") or ())
-        if not any(isinstance(f, dict) and f.get("field") == "isST" for f in filters):
-            filters.append({"field": "isST", "op": "eq", "value": 0})
-        market["filters"] = filters
+    if market_index:
+        market["index"] = str(market_index)
+    is_cn_a = str(doc.get("dataset_id") or "") == "cn_a" or str(market.get("scope") or "").startswith("CN_A")
+    if market_filters is not None:
+        market["filters"] = _effective_cn_a_filters(market_filters, default_exclude_st=is_cn_a)
+        doc["market"] = market
+    elif is_cn_a:
+        market["filters"] = _effective_cn_a_filters(list(market.get("filters") or ()), default_exclude_st=True)
         doc["market"] = market
     if params is not None:
         doc["params"] = dict(params)
@@ -1846,9 +1931,86 @@ def record_cashflow(
     return _summary(document)
 
 
+def _canonical_strategy_key_from_parts(
+    module: str | None,
+    params: dict | None,
+    market: dict | None = None,
+) -> str:
+    payload = {
+        "module": str(module or ""),
+        "params": dict(params or {}),
+        "market": _canonical_market_contract(market),
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+
+
 def _canonical_strategy_key(root: Path, module: str | None, config_rel: str | None) -> str:
-    params = _read_config_params(root, config_rel)
-    return f"{module or ''}|{json.dumps(params, sort_keys=True, ensure_ascii=False, default=str)}"
+    doc = _read_config_doc(root, config_rel)
+    params = dict(doc.get("params") or {}) if isinstance(doc.get("params"), dict) else {}
+    market = dict(doc.get("market") or {}) if isinstance(doc.get("market"), dict) else {}
+    return _canonical_strategy_key_from_parts(module, params, market)
+
+
+def resolve_arena_slot(
+    root: Path,
+    *,
+    arena_id: str,
+    module: str,
+    params: dict | None = None,
+    market_filters: list[dict] | None = None,
+    market_index: str | None = None,
+) -> tuple[str, bool, str | None]:
+    """Resolve an immutable arena slot before freezing a config.
+
+    Returns ``(resolved_arena_id, already_enrolled, challenger_tag)``.
+    - If an existing arena already runs the exact same ``(module, params, market)``,
+      returns its ``arena_id`` with ``already_enrolled=True`` so frozen configs are never overwritten.
+    - If ``arena_id`` is free, returns ``(arena_id, False, None)``.
+    - If ``arena_id`` is occupied by a *different* config (e.g. a legacy arena without ST filter
+      or an older parameter set), mints a non-colliding Challenger slug so both run in parallel.
+    """
+    import hashlib
+
+    root = Path(root)
+    slug = normalize_arena_id(arena_id)
+    eff_market: dict = {
+        "scope": "CN_A_SH_SZ",
+        "filters": _effective_cn_a_filters(market_filters, default_exclude_st=True),
+    }
+    if market_index:
+        eff_market["index"] = str(market_index)
+    target_key = _canonical_strategy_key_from_parts(module, params or {}, eff_market)
+
+    folder = root / ARENA_DIR
+    existing_by_slug: dict[str, dict] = {}
+    if folder.is_dir():
+        for file in sorted(folder.glob("*.json")):
+            try:
+                doc = json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            cur_slug = str(doc.get("arena_id") or file.stem)
+            existing_by_slug[cur_slug] = doc
+            if _canonical_strategy_key(root, doc.get("strategy"), doc.get("config")) == target_key:
+                return cur_slug, True, None
+
+    if slug not in existing_by_slug:
+        return slug, False, None
+
+    # Occupied by a different config -> mint a clean Challenger slot without mutating the existing arena!
+    old_doc = existing_by_slug[slug]
+    old_cfg = _read_config_doc(root, old_doc.get("config"))
+    old_excl_st = _config_excludes_st(old_cfg)
+    new_excl_st = _config_excludes_st({"market": eff_market})
+    if new_excl_st and not old_excl_st:
+        cand = normalize_arena_id(f"{slug}_nost")
+        if cand not in existing_by_slug:
+            return cand, False, "去ST"
+    digest = hashlib.sha1(target_key.encode("utf-8")).hexdigest()[:6]
+    cand = normalize_arena_id(f"{slug[:72]}_{digest}")
+    return cand, cand in existing_by_slug, f"v-{digest[:4]}"
 
 
 def register_arena(

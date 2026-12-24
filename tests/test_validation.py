@@ -452,6 +452,153 @@ class StrategyGateTests(TestCase):
         self.assertFalse(next(p for p in cleared if p["id"] == "fred")["configured"])
         self.assertGreaterEqual(len(list_providers(root=root)), 2)
 
+    def test_run_headers_index_backfill_and_market_projection(self):
+        from protocol import TableQuery
+        root = Path(self.enterContext(TemporaryDirectory()))
+        data = build_data(root)
+        self.addCleanup(data.close)
+        research = Research(data)
+        row = {
+            "run_id": "run-st-1", "strategy_id": "plugins.strategies.multi_factor", "dataset_id": "cn_a",
+            "status": "succeeded", "first_at": "2024-01-02", "last_at": "2026-12-22", "steps": 600,
+            "fills": 10, "final_cash": "100000", "final_equity": "1600000", "pending_orders": 0,
+            "manifest": {
+                "run_id": "run-st-1", "strategy_id": "plugins.strategies.multi_factor", "status": "succeeded",
+                "parameters": {"factors": "dedup_12_ml", "horizon": 5},
+                "effective_config": {
+                    "module": "plugins.strategies.multi_factor",
+                    "market": {"scope": "CN_A_SH_SZ", "filters": [{"field": "isST", "op": "eq", "value": 0}]},
+                },
+            },
+            "metadata": {
+                "provenance": {"source_hashes": {f"k{i}": "x" * 64 for i in range(200)}},
+                "metrics": {"sharpe": 1.42, "observations": 600, "total_return": 0.60, "max_drawdown": -0.12},
+            },
+            "trace_sections": [], "result_fields": [],
+            "hashes": {"manifest": "hm1", "metrics": "ht1"},
+        }
+        with data.transaction():
+            research.write("runs", [row])
+
+        # Write-through populated run_headers immediately
+        hdr_rows = research.rows("run_headers")
+        self.assertEqual(len(hdr_rows), 1)
+        self.assertAlmostEqual(hdr_rows[0]["sharpe"], 1.42)
+        self.assertEqual(hdr_rows[0]["market"]["filters"], [{"field": "isST", "op": "eq", "value": 0}])
+
+        # Delete run_headers to simulate pre-upgrade lake and verify streaming Parquet backfill
+        data.delete(TableQuery("run_headers"))
+        research._header_cache.clear()
+        self.assertEqual(research.rows("run_headers"), [])
+
+        items, lake = research._validation_ledger()
+        self.assertIn("run-st-1", lake)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["market"]["filters"], [{"field": "isST", "op": "eq", "value": 0}])
+        self.assertAlmostEqual(items[0]["metrics"]["sharpe"], 1.42)
+
+        listed = research.list()
+        self.assertEqual(listed["total"], 1)
+        self.assertEqual(listed["items"][0]["id"], "run-st-1")
+        self.assertEqual(listed["items"][0]["manifest_sha256"], "hm1")
+        # Backfill persisted into catalog native table
+        self.assertEqual(len(research.rows("run_headers")), 1)
+
+    def test_reconcile_rejects_cherry_picked_codes_and_enrolls_challenger_variant(self):
+        from unittest import mock
+        from core import paper
+        from core.reconciler import reconcile
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        start = date(2023, 1, 2)
+        days = [(start + timedelta(days=i)).isoformat() for i in range(700)]
+        rng = np.random.default_rng(7)
+        strong_ret = rng.normal(0.0014, 0.007, 700)
+        weak_short_ret = rng.normal(-0.0005, 0.01, 520)
+
+        # Pre-seed an existing legacy arena WITHOUT isST filter
+        legacy_cfg = root / "configs" / "alpha158_dynamic_ridge.json"
+        legacy_cfg.parent.mkdir(parents=True, exist_ok=True)
+        legacy_cfg.write_text(json.dumps({
+            "module": "plugins.strategies.alpha158_dynamic_ridge",
+            "params": {"positions": 15, "horizon": 5},
+            "dataset_id": "cn_a",
+            "market": {"scope": "CN_A_SH_SZ"},
+        }), encoding="utf-8")
+        paper.register_arena(
+            root,
+            arena_id="alpha158_dynamic_ridge",
+            module="plugins.strategies.alpha158_dynamic_ridge",
+            config_rel="configs/alpha158_dynamic_ridge.json",
+            label="alpha158_dynamic_ridge",
+        )
+
+        # Fake research ledger with:
+        # 1) cherry-picked 5-stock run (must be REJECTED!)
+        # 2) unrelated weak shorter run (must NOT truncate healthy strategy's history!)
+        # 3) healthy full-market alpha158 run with isST==0 (must auto-enroll as Challenger!)
+        items = [
+            {
+                "id": "cherry-1", "strategy_id": "plugins.strategies.moving_average_cross",
+                "status": "succeeded", "parameters": {"fast_window": 60, "slow_window": 150},
+                "market": {"scope": "CN_A", "codes": ["sh.600036", "sh.601318"]},
+                "metrics": {"sharpe": 2.5, "observations": 700},
+            },
+            {
+                "id": "short-loser", "strategy_id": "plugins.strategies.quality_value",
+                "status": "succeeded", "parameters": {"positions": 10},
+                "market": {"scope": "CN_A_SH_SZ"},
+                "metrics": {"sharpe": -0.3, "observations": 520},
+            },
+            {
+                "id": "alpha-nost", "strategy_id": "plugins.strategies.alpha158_dynamic_ridge",
+                "status": "succeeded", "parameters": {"positions": 15, "horizon": 5},
+                "market": {"scope": "CN_A_SH_SZ", "filters": [{"field": "isST", "op": "eq", "value": 0}]},
+                "metrics": {"sharpe": 2.4, "observations": 700},
+            },
+        ]
+
+        class _FakeResearch:
+            def _validation_ledger(self):
+                return items, {"cherry-1", "short-loser", "alpha-nost"}
+
+            def _equity_series_batch(self, rids):
+                m = {
+                    "cherry-1": (days, strong_ret),
+                    "short-loser": (days[-520:], weak_short_ret),
+                    "alpha-nost": (days, strong_ret),
+                }
+                return {r: m[r] for r in rids if r in m}
+
+        # Benchmark with FX lag (stops 5 days early, raises on ranged query, succeeds on chart query)
+        class _LaggedBench:
+            def series(self, bid, start_d=None, end_d=None):
+                if start_d is not None or end_d is not None:
+                    raise ValueError("benchmark dates exceed requested interval")
+                pts = [{"at": d, "close": 100.0 * (1.0002 ** i)} for i, d in enumerate(days[:-5])]
+                return {"points": pts}
+
+        with mock.patch("core.reconciler._is_clean_strategy", return_value=(True, "ok")):
+            res = reconcile(root, _FakeResearch(), _LaggedBench(), dry_run=False)
+
+        cands = [c["arena_id"] for c in res["healthy_candidates"]]
+        self.assertNotIn("moving_average_cross", cands)
+        self.assertIn("alpha158_dynamic_ridge", cands)
+        # Legacy arena was preserved untouched AND compliant challenger enrolled side-by-side!
+        self.assertEqual(res["arenas_enrolled"], ["alpha158_dynamic_ridge_nost"])
+        arenas = {a["arena_id"]: a for a in paper.list_arenas(root)}
+        self.assertIn("alpha158_dynamic_ridge", arenas)
+        self.assertIn("alpha158_dynamic_ridge_nost", arenas)
+        self.assertEqual(arenas["alpha158_dynamic_ridge"]["config"], "configs/alpha158_dynamic_ridge.json")
+        self.assertEqual(arenas["alpha158_dynamic_ridge_nost"]["config"], "data/paper/configs/alpha158_dynamic_ridge_nost.json")
+
+        # Re-running reconcile is 100% idempotent (zero duplicate arenas created)
+        with mock.patch("core.reconciler._is_clean_strategy", return_value=(True, "ok")):
+            res2 = reconcile(root, _FakeResearch(), _LaggedBench(), dry_run=False)
+        self.assertEqual(res2["arenas_enrolled"], [])
+        self.assertEqual(len(paper.list_arenas(root)), 2)
+
+
 
 
 
