@@ -10,14 +10,16 @@ from time import monotonic
 from zoneinfo import ZoneInfo
 
 from protocol import DataError, SQLQuery
-from collect.intraday import clv as _clv, score_national_team
+from collect.intraday import compute_waveform_regimes, score_national_team
 from collect.macro import (
     MacroRadar,
     _FAIL_TTL,
     _LAG_TTL,
     _SHANGHAI,
+    fetch_sina_intraday_5m,
     ny_expected_window as _ny_vix_window,
     parse_series_csv as _parse_vix_csv,
+    sse_etf_share_delta,
 )
 
 _SCAN_KEYS = ('source', 'catalogue', 'name_field', 'calendar', 'timezone',
@@ -290,16 +292,46 @@ class Radar:
                 exp_v, cached_v = cache[key] if isinstance(cache[key], tuple) else (None, cache[key])
                 if exp_v is None or monotonic() < exp_v:
                     return cached_v
-            try:
-                pkt = BaostockDaily({'params': {'interval': 0.001, 'retries': 1, 'workers': 1}}).collect({
-                    'codes': codes, 'start': day, 'end': day, 'frequency': '5', 'adjustflag': '3',
-                    'fields': ['date', 'time', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount']})
-            except Exception as error:
-                return dict(date=day, signal=False, as_of=None, watermark=day, state='unavailable', items=[],
-                            available=True, burst_count=0, scored_count=0, min_breadth=5,
-                            judgment=score_national_team(None, None), error=str(error)[:160])
+
+            # Always prepare daily waveform + official SSE shares so verdicts survive any 5m provider outage.
+            daily_day = None
+            share_info = None
+            mb = 5
+            if getattr(self, 'data', None) is not None:
+                try:
+                    daily_res = self._daily(days=60)
+                    mb = int(daily_res.get('min_breadth') or 5)
+                    d_list = daily_res.get('days', ())
+                    idx_d = next((i for i, d in enumerate(d_list) if d['date'] == day), None)
+                    if idx_d is not None:
+                        daily_day = d_list[idx_d]
+                        prev_d = d_list[idx_d + 1]['date'] if idx_d + 1 < len(d_list) else None
+                        prev5_d = d_list[idx_d + 5]['date'] if idx_d + 5 < len(d_list) else None
+                        prices = {f['code']: f['close'] for f in daily_day.get('funds', ()) if f.get('close')}
+                        if any(c.startswith('sh.51') or c.startswith('sh.588') for c in codes):
+                            share_info = sse_etf_share_delta(day, prev_d, prev5_d, prices=prices)
+                except Exception:
+                    daily_day = None
+
+            # Primary: Sina concurrent 5m (~350ms for 12 ETFs x 22 days, zero login/blacklist);
+            # Fallback: BaoStock for older history or unit-test synthetic watchlists.
+            records = fetch_sina_intraday_5m(codes, day)
+            if records is None:
+                try:
+                    pkt = BaostockDaily({'params': {'interval': 0.001, 'retries': 1, 'workers': 1}}).collect({
+                        'codes': codes, 'start': day, 'end': day, 'frequency': '5', 'adjustflag': '3',
+                        'fields': ['date', 'time', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount']})
+                    records = pkt['records']
+                except Exception as error:
+                    fallback = dict(date=day, signal=False, as_of=None, watermark=day, state='unavailable', items=[],
+                                    available=True, burst_count=0, scored_count=0, min_breadth=5,
+                                    error=str(error)[:160])
+                    if share_info is not None:
+                        fallback['shares'] = share_info
+                    fallback['judgment'] = score_national_team(daily=daily_day, intraday=None, shares=share_info, min_breadth=mb)
+                    return fallback
             by_code = {}
-            for row in pkt['records']:
+            for row in records:
                 if row.get('amount') is not None:
                     by_code.setdefault(row['code'], []).append(row)
             names = self._fund_names()
@@ -326,12 +358,9 @@ class Radar:
                     residual_share=analysis['residual_window_share'],
                     status='surge' if analysis['burst'] else 'normal',
                     window=[s_pos, s_pos + analysis['window_buckets']],
-                    flow_direction=analysis['flow_direction'],
-                    flow_score=analysis['flow_score'],
+                    afternoon_burst=analysis['afternoon_burst'],
                     window_return=analysis['window_return'],
                     day_return=analysis['day_return'],
-                    bvc_window=analysis['bvc_window'],
-                    clv=analysis['clv'],
                     series=[{
                         'at': x['time'],
                         'amount': float(x['amount']),
@@ -366,23 +395,14 @@ class Radar:
                 lead = next((c for c in candidates if c[0] == 'sh.510300'), None) or max(candidates, key=lambda c: c[2]['total_amount'])
                 preview = _build_entry(*lead)
 
-            # Fuse with that session's daily OHLCVA slice (from cache) for a single definitive verdict.
-            daily_day = None
-            mb = 5
-            if getattr(self, 'data', None) is not None:
-                try:
-                    daily_res = self._daily(days=60)
-                    mb = int(daily_res.get('min_breadth') or 5)
-                    daily_day = next((d for d in daily_res.get('days', ()) if d['date'] == day), None)
-                except Exception:
-                    daily_day = None
-
             verdict = dict(date=day, signal=len(items) >= 5, as_of=day if items else None, watermark=day,
                            state='signal' if len(items) >= 5 else ('clear' if scored else 'unavailable'),
                            items=items, available=True, burst_count=len(items), scored_count=scored, min_breadth=5)
             if preview is not None:
                 verdict['preview'] = preview
-            verdict['judgment'] = score_national_team(daily=daily_day, intraday=verdict, min_breadth=mb)
+            if share_info is not None:
+                verdict['shares'] = share_info
+            verdict['judgment'] = score_national_team(daily=daily_day, intraday=verdict, shares=share_info, min_breadth=mb)
             if len(cache) >= 120:
                 cache.pop(next(iter(cache)), None)
             cache[key] = (None if (scored > 0 and (target_date < now_cn.date() or now_cn.time() >= time(15, 5))) else monotonic() + _FAIL_TTL, verdict)
@@ -404,12 +424,14 @@ class Radar:
         cache, ck = getattr(self, '_wm_cache', {}), ('daily', self._wm(bar_tbl, 'date'), tuple(codes), days, mr, ma, mb)
         if ck in cache:
             return cache[ck]
+        # Pull extra 65 sessions internally so CFAR guard-band plateau detection has a clean pre-regime baseline.
+        fetch_days = min(days + 65, 220)
         tail = ("SELECT wm.watermark, f.code, f.code_name, f.d, f.amount, f.baseline, f.ratio, f.year_pct,"
                 " f.open, f.high, f.low, f.close, f.prev_close, f.close_20d, f.volume,"
                 " f.active, b.scored, b.active_count, b.total_amount, b.total_all_amount, b.baseline_all_amount"
                 " FROM wm LEFT JOIN (flagged f JOIN by_day b ON f.d = b.d) ON TRUE"
                 " ORDER BY f.d DESC, f.active DESC, f.amount DESC")
-        rows = self._query_daily(bar_tbl, cat_tbl, codes, mr, ma, trim_days=days, extra_sql=tail)
+        rows = self._query_daily(bar_tbl, cat_tbl, codes, mr, ma, trim_days=fetch_days, extra_sql=tail)
         wm = _iso(rows[0]['watermark']) if rows else None
         if wm is None:
             return empty
@@ -425,12 +447,10 @@ class Radar:
                 total_all_amount=float(r['total_all_amount'] or 0.0),
                 baseline_all_amount=float(r['baseline_all_amount'] or 0.0),
             ))
-            o, h, l, c, pc, c20 = (r.get(k) for k in ('open', 'high', 'low', 'close', 'prev_close', 'close_20d'))
+            o, c, pc, c20 = (r.get(k) for k in ('open', 'close', 'prev_close', 'close_20d'))
             ret = ((float(c) - float(pc)) / float(pc)) if (c is not None and pc is not None and float(pc) > 0) else None
             intr = ((float(c) - float(o)) / float(o)) if (c is not None and o is not None and float(o) > 0) else None
             ret20 = ((float(c) - float(c20)) / float(c20)) if (c is not None and c20 is not None and float(c20) > 0) else None
-            f_clv = _clv(float(h) if h is not None else None, float(l) if l is not None else None,
-                         float(c) if c is not None else None) if (h is not None and l is not None and c is not None) else None
             f_sign = 1 if (ret if ret is not None else (intr if intr is not None else 0.0)) >= 0 else -1
             e['funds'].append(dict(
                 code=r['code'], name=r['code_name'] or r['code'],
@@ -440,16 +460,19 @@ class Radar:
                 close=float(c) if c is not None else None,
                 return_pct=round(ret, 5) if ret is not None else None,
                 intraday_return=round(intr, 5) if intr is not None else None,
-                clv=round(f_clv, 4) if f_clv is not None else None,
                 ret_20d=round(ret20, 5) if ret20 is not None else None,
                 sign=f_sign,
             ))
+        # Compute chronological CFAR waveform regimes (impulse spike vs rectangular TWAP plateau).
+        asc_days = sorted(grouped)
+        waveforms = compute_waveform_regimes([grouped[d]['total_all_amount'] for d in asc_days])
+        wf_by_day = dict(zip(asc_days, waveforms))
+
         timeline = []
-        for day in sorted(grouped, reverse=True):
+        for day in sorted(grouped, reverse=True)[:days]:
             e = grouped[day]
             active = [f for f in e['funds'] if f['active']]
             top = max(active, key=lambda f: f['ratio']) if active else (max(e['funds'], key=lambda f: f['amount']) if e['funds'] else None)
-            # Amount-weighted basket return & standard A-share bar sign (+1 red, -1 green).
             w_num = w_den = 0.0
             for f in e['funds']:
                 r_val = f['return_pct'] if f['return_pct'] is not None else f['intraday_return']
@@ -460,6 +483,9 @@ class Radar:
             e['basket_return'] = round(basket_ret, 5) if basket_ret is not None else None
             e['basket_ratio'] = round(e['total_all_amount'] / e['baseline_all_amount'], 3) if e['baseline_all_amount'] > 0 else None
             e['sign'] = 1 if (basket_ret is None or basket_ret >= 0) else -1
+            e['waveform_info'] = wf_by_day[day]
+            e['waveform'] = wf_by_day[day]['waveform']
+            e['guard_baseline'] = wf_by_day[day]['guard_baseline']
             e['judgment'] = score_national_team(daily=e, min_breadth=mb)
             if e['verdict'] == 'signal':
                 detail = (f"最高 {top['name']} {top['ratio']:.1f}×" if top else '') + (f"，位于近一年 {top['year_pct']:.0%} 分位" if top and top['year_pct'] is not None else '')

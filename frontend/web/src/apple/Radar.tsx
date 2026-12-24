@@ -21,15 +21,26 @@ interface JudgmentFactor {
 
 interface Judgment {
   direction: 'entry' | 'exit' | 'neutral';
+  waveform?: 'impulse' | 'plateau' | 'normal';
   entry_confidence: number;
   exit_confidence: number;
   neutral_confidence: number;
   confidence: number;
   verdict_label: string;
-  basis: 'daily+intraday' | 'daily' | 'intraday' | 'none';
-  polarity?: number;
+  basis: string;
   summary: string;
   factors?: JudgmentFactor[];
+}
+
+interface ShareDelta {
+  date: string;
+  prev_date?: string | null;
+  total_yi: number;
+  delta_1d_yi: number | null;
+  delta_5d_yi: number | null;
+  est_rmb_1d_yi?: number | null;
+  funds_count?: number;
+  by_code_delta_yi?: Record<string, number>;
 }
 
 interface SeriesPoint {
@@ -77,6 +88,7 @@ interface Result {
   min_breadth?: number;
   total_count?: number;
   surge_count?: number;
+  shares?: ShareDelta;
   judgment?: Judgment;
   error?: string;
 }
@@ -119,6 +131,9 @@ interface DayVerdict {
   basket_return?: number | null;
   basket_ratio?: number | null;
   sign?: number;
+  waveform?: 'impulse' | 'plateau' | 'normal';
+  guard_baseline?: number;
+  waveform_info?: {waveform: string; plateau_days: number; cv_10d: number; plateau_ratio: number; elev_10d: number};
   judgment?: Judgment;
 }
 
@@ -316,6 +331,19 @@ function intradayVolumeOption(item: Row): EChartsCoreOption {
 /** Official ECharts 40-day red/green turnover bar chart for broad-based ETF basket. */
 function dailyVolumeOption(chronological: DayVerdict[]): EChartsCoreOption {
   const dates = chronological.map(d => d.date.slice(5));
+  // Detect contiguous rectangular plateau spans for visual boxcar shading.
+  const plateauAreas: [{xAxis: string}, {xAxis: string}][] = [];
+  let startIdx: number | null = null;
+  for (let i = 0; i < chronological.length; i++) {
+    if (chronological[i].waveform === 'plateau') {
+      if (startIdx == null) startIdx = i;
+    } else if (startIdx != null) {
+      plateauAreas.push([{xAxis: dates[startIdx]}, {xAxis: dates[i - 1]}]);
+      startIdx = null;
+    }
+  }
+  if (startIdx != null) plateauAreas.push([{xAxis: dates[startIdx]}, {xAxis: dates[chronological.length - 1]}]);
+
   return {
     animation: false,
     backgroundColor: 'transparent',
@@ -332,9 +360,15 @@ function dailyVolumeOption(chronological: DayVerdict[]): EChartsCoreOption {
         if (!d) return '';
         const amt = d.total_all_amount ?? d.total_amount;
         const j = d.judgment;
+        const wf = d.waveform_info;
+        const wfLabel = d.waveform === 'plateau'
+          ? `<span style="color:${DOWN_COLOR}">矩形平台（连续 ${wf?.plateau_days ?? 0} 日 · CV ${number(wf?.cv_10d ?? 0, 2)}）</span>`
+          : d.waveform === 'impulse'
+            ? `<span style="color:${UP_COLOR}">尖峰脉冲</span>`
+            : '常态';
         return [
-          `<b>${d.date}</b> · ${d.active_count}/${d.scored} 只放量`,
-          `宽基总成交额：<b>${yi(amt)}</b>${d.basket_ratio != null ? ` (${number(d.basket_ratio, 2)}×)` : ''}`,
+          `<b>${d.date}</b> · ${wfLabel}`,
+          `宽基总成交额：<b>${yi(amt)}</b>${d.basket_ratio != null ? ` (${number(d.basket_ratio, 2)}×)` : ''} · ${d.active_count}/${d.scored} 只放量`,
           d.basket_return != null ? `篮子涨跌：<b style="color:${d.basket_return >= 0 ? UP_COLOR : DOWN_COLOR}">${pctText(d.basket_return)}</b>` : '',
           j ? `进场 <b style="color:${UP_COLOR}">${j.entry_confidence}%</b> · 离场 <b style="color:${DOWN_COLOR}">${j.exit_confidence}%</b>` : '',
           j ? `<span style="color:#5c5c62">${j.verdict_label}</span>` : '',
@@ -359,7 +393,7 @@ function dailyVolumeOption(chronological: DayVerdict[]): EChartsCoreOption {
         data: chronological.map(d => {
           const amtYi = Number(((d.total_all_amount ?? d.total_amount) / 1e8).toFixed(2));
           const up = (d.sign ?? 1) >= 0;
-          const highlight = d.verdict === 'signal' || (d.judgment?.direction ?? 'neutral') !== 'neutral';
+          const highlight = d.verdict === 'signal' || d.waveform === 'plateau' || (d.judgment?.direction ?? 'neutral') !== 'neutral';
           return {
             value: amtYi,
             itemStyle: {
@@ -368,10 +402,18 @@ function dailyVolumeOption(chronological: DayVerdict[]): EChartsCoreOption {
             },
           };
         }),
+        markArea: plateauAreas.length ? {
+          silent: true,
+          itemStyle: {color: 'rgba(22,135,93,0.09)'},
+          data: plateauAreas,
+        } : undefined,
       },
       {
-        name: '20日基准', type: 'line', showSymbol: false,
-        data: chronological.map(d => d.baseline_all_amount ? Number((d.baseline_all_amount / 1e8).toFixed(2)) : null),
+        name: '平台前基线', type: 'line', showSymbol: false,
+        data: chronological.map(d => {
+          const b = d.guard_baseline ?? d.baseline_all_amount;
+          return b ? Number((b / 1e8).toFixed(2)) : null;
+        }),
         lineStyle: {color: '#86868b', width: 1.2, type: 'dashed'},
       },
     ],
@@ -454,7 +496,14 @@ function IntradayVolumeChart({item}: {item: Row}) {
 function ConfidencePanel({judgment, compact = false}: {judgment?: Judgment; compact?: boolean}) {
   if (!judgment || judgment.basis === 'none') return null;
   const tone = judgment.direction === 'entry' ? 'red' : judgment.direction === 'exit' ? 'green' : undefined;
-  const basisLabel = judgment.basis === 'daily+intraday' ? '日线 + 分时' : judgment.basis === 'daily' ? '仅日线初判' : '仅分时';
+  const basisMap: Record<string, string> = {
+    'daily+intraday+shares': '日线 + 分时 + 份额',
+    'daily+shares': '日线 + 份额',
+    'daily+intraday': '日线 + 分时',
+    daily: '仅日线初判',
+    intraday: '仅分时',
+  };
+  const basisLabel = basisMap[judgment.basis] ?? judgment.basis;
   return <div className="nt-verdict">
     <div className="nt-verdict-head">
       <span className={`nt-verdict-title ${judgment.direction}`}>{judgment.verdict_label}</span>
@@ -907,31 +956,34 @@ export function RadarDetail({id}: {id?: string}) {
         <button className="btn sm" type="button" disabled={intraday.status === 'pending'}
           onClick={() => void intraday.invoke()}>重新扫描分时</button>
       </div>
-      {chartItems.map(item =>
-        <div key={item.code} style={{marginTop: 10}}>
+      {chartItems.map(item => {
+        const shareDelta = intraday.value?.shares?.by_code_delta_yi?.[item.code];
+        return <div key={item.code} style={{marginTop: 10}}>
           <div className="inline" style={{fontSize: 13, gap: 6}}>
             <b>{item.name}</b>
             <span className="muted">{item.code}</span>
             {item.status === 'surge' && <>
               <span>· {minuteClock(item.at)} 起集中</span>
-              {item.residual_share != null && <Tag tone={item.flow_direction === 'exit' ? 'green' : 'red'}>
-                {item.flow_direction === 'exit' ? '卖压' : '买盘'} +{number(item.residual_share * 100, 1)}%
-              </Tag>}
+              {item.residual_share != null && <Tag tone="red">集中 +{number(item.residual_share * 100, 1)}%</Tag>}
               {item.window_return != null && <span className={item.window_return >= 0 ? 'up num' : 'down num'}>
                 窗口 {pctText(item.window_return)}
               </span>}
             </>}
+            {shareDelta != null && Math.abs(shareDelta) >= 0.5 && <Tag tone={shareDelta > 0 ? 'red' : 'green'}>
+              份额 {shareDelta > 0 ? '+' : ''}{number(shareDelta, 1)} 亿份
+            </Tag>}
           </div>
           <IntradayVolumeChart item={item} />
-        </div>)}
+        </div>;
+      })}
     </Card>}
 
     {!chosen && chronological.length >= 2 && <Card title="近 40 日宽基 ETF 成交额（红涨绿跌）"
-      hint="点击任意柱子查看当日 5 分钟分时与置信度">
+      hint="点击任意柱子查看当日 5 分钟分时、份额与置信度">
       <Chart option={dailyChartOption} height={220}
         onSelect={idx => { const d = chronological[idx]; if (d) go({name: 'radarTarget', target: d.date}); }} />
       <div className="muted" style={{fontSize: 11, marginTop: 4}}>
-        红柱 = 当日宽基加权收涨 · 绿柱 = 加权收跌 · 高饱和柱 = 触发放量或进出场信号 · 虚线 = 20 日基准成交额
+        红柱 = 当日收涨 · 绿柱 = 收跌 · 尖峰脉冲 = 托底/扫货特征 · 绿色阴影区 = 矩形持续放量（匀速离场特征）· 虚线 = 平台前常态基线
       </div>
     </Card>}
 

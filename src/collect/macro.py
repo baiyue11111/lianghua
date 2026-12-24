@@ -23,7 +23,180 @@ _CBOE_VIX_URL = 'https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_His
 _YAHOO_URL = 'https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=2y&interval=1d'
 _POLY_URL = 'https://gamma-api.polymarket.com/events?active=true&closed=false&order=volume24hr&ascending=false&limit=60'
 _XWLB_URL = 'https://cn.govopendata.com/xinwenlianbo/{ymd}/'
+_SSE_ETF_SHARES_URL = 'https://query.sse.com.cn/commonQuery.do'
+_SSE_CORE_ETF_CODES = frozenset({
+    '510300', '510310', '510330', '510050', '510500',
+    '512500', '512100', '588000', '588080',
+})
+_SSE_SHARES_CACHE: dict = {}
+_SSE_SHARES_LOCK = Lock()
 _log = logging.getLogger(__name__)
+
+
+def fetch_sse_etf_shares(stat_date: str, *, timeout: float = 5.0):
+    """Fetch official SSE daily total shares (万份) for flagship broad-based ETFs.
+
+    Settled dates are cached permanently in memory (bounded to 240 dates);
+    failures carry a short retry TTL so offline environments degrade cleanly.
+    """
+    now_cn = datetime.now(_SHANGHAI)
+    now_ts = now_cn.timestamp()
+    cached = _SSE_SHARES_CACHE.get(stat_date)
+    if cached is not None:
+        exp, val = cached
+        if exp is None or now_ts < exp:
+            return val
+    with _SSE_SHARES_LOCK:
+        cached = _SSE_SHARES_CACHE.get(stat_date)
+        if cached is not None:
+            exp, val = cached
+            if exp is None or now_ts < exp:
+                return val
+        try:
+            resp = session().get(
+                _SSE_ETF_SHARES_URL,
+                params={
+                    'sqlId': 'COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L',
+                    'STAT_DATE': stat_date,
+                    'isPagination': 'true',
+                    'pageHelp.pageSize': 2000,
+                    'pageHelp.pageNo': 1,
+                    'pageHelp.beginPage': 1,
+                    'pageHelp.cacheSize': 1,
+                    'pageHelp.endPage': 1,
+                },
+                headers={'Referer': 'https://www.sse.com.cn/', 'User-Agent': 'Mozilla/5.0'},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            rows = (resp.json() or {}).get('result') or []
+            out = {}
+            for row in rows:
+                code = str(row.get('SEC_CODE') or '')
+                if code in _SSE_CORE_ETF_CODES:
+                    try:
+                        val = float(row['TOT_VOL'])
+                        if isfinite(val) and val > 0:
+                            out['sh.' + code] = val
+                    except (KeyError, TypeError, ValueError):
+                        continue
+            if not out:
+                _SSE_SHARES_CACHE[stat_date] = (now_ts + _FAIL_TTL, None)
+                return None
+            settled = stat_date < now_cn.date().isoformat() or now_cn.time() >= time(20, 0)
+            if len(_SSE_SHARES_CACHE) >= 240:
+                _SSE_SHARES_CACHE.pop(next(iter(_SSE_SHARES_CACHE)), None)
+            _SSE_SHARES_CACHE[stat_date] = (None if settled else now_ts + _LAG_TTL, out)
+            return out
+        except Exception as err:
+            _log.warning('SSE ETF shares %s: %s', stat_date, err)
+            _SSE_SHARES_CACHE[stat_date] = (now_ts + _FAIL_TTL, None)
+            return None
+
+
+def sse_etf_share_delta(day: str, prev_day: str | None, prev5_day: str | None = None,
+                        *, prices: dict[str, float] | None = None) -> dict | None:
+    """Compute 1-day and 5-day official SSE flagship ETF share deltas (亿份 & est 亿元)."""
+    cur = fetch_sse_etf_shares(day)
+    if not cur:
+        return None
+    prev1 = fetch_sse_etf_shares(prev_day) if prev_day else None
+    prev5 = fetch_sse_etf_shares(prev5_day) if prev5_day else None
+    if not prev1 and not prev5:
+        return None
+    common1 = set(cur) & set(prev1) if prev1 else set()
+    common5 = set(cur) & set(prev5) if prev5 else set()
+    d1_yi = round(sum(cur[c] - prev1[c] for c in common1) / 1e4, 2) if common1 else None
+    d5_yi = round(sum(cur[c] - prev5[c] for c in common5) / 1e4, 2) if common5 else None
+    est_rmb = None
+    if common1 and prices:
+        rmb = sum((cur[c] - prev1[c]) * float(prices.get(c) or 0.0) / 1e4 for c in common1 if prices.get(c))
+        est_rmb = round(rmb, 1)
+    by_code = {c: round((cur[c] - prev1[c]) / 1e4, 2) for c in sorted(common1)} if common1 else {}
+    return {
+        'date': day,
+        'prev_date': prev_day,
+        'total_yi': round(sum(cur.values()) / 1e4, 2),
+        'delta_1d_yi': d1_yi,
+        'delta_5d_yi': d5_yi,
+        'est_rmb_1d_yi': est_rmb,
+        'funds_count': len(cur),
+        'by_code_delta_yi': by_code,
+    }
+
+
+_SINA_5M_URL = 'https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_k=/CN_MarketDataService.getKLineData'
+_SINA_5M_CACHE: dict = {}
+_SINA_5M_LOCK = Lock()
+
+
+def fetch_sina_intraday_5m(codes: list[str], day: str, *, datalen: int = 1023, timeout: float = 8.0) -> list[dict] | None:
+    """Fetch 5-minute OHLCVA bars for A-share ETFs via Sina (~350ms for 12 ETFs x 22 days).
+
+    One concurrent fetch populates ~21 trading days in memory so switching dates
+    across the last month hits RAM in <1ms without touching BaoStock.
+    """
+    import re as _re
+    if not codes or not all(_re.fullmatch(r'(?:sh|sz)\.\d{6}', c) for c in codes):
+        return None
+    now_ts = datetime.now(_SHANGHAI).timestamp()
+    key = tuple(sorted(codes))
+    cached = _SINA_5M_CACHE.get(key)
+    if cached is not None and now_ts < cached[0]:
+        by_day = cached[1]
+        return by_day.get(day) if day in by_day else None
+    with _SINA_5M_LOCK:
+        cached = _SINA_5M_CACHE.get(key)
+        if cached is not None and now_ts < cached[0]:
+            by_day = cached[1]
+            return by_day.get(day) if day in by_day else None
+
+        def _fetch_one(code: str):
+            sym = code.replace('.', '')
+            resp = session().get(
+                _SINA_5M_URL,
+                params={'symbol': sym, 'scale': '5', 'ma': 'no', 'datalen': str(datalen)},
+                headers={'Referer': 'https://finance.sina.com.cn/', 'User-Agent': 'Mozilla/5.0'},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            m = _re.search(r'\((\[.*\])\);?$', resp.text.strip(), _re.S)
+            rows = json.loads(m.group(1)) if m else []
+            out = []
+            for r in rows:
+                stamp = str(r.get('day') or '')
+                if len(stamp) < 16:
+                    continue
+                d_iso = stamp[:10]
+                t_compact = stamp[:19].replace('-', '').replace(':', '').replace(' ', '') + '000'
+                try:
+                    amt = float(r['amount']) if r.get('amount') is not None else float(r['volume']) * float(r['close'])
+                    out.append((d_iso, {
+                        'date': d_iso, 'time': t_compact, 'code': code,
+                        'open': float(r['open']), 'high': float(r['high']),
+                        'low': float(r['low']), 'close': float(r['close']),
+                        'volume': float(r['volume']), 'amount': amt,
+                    }))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            return out
+
+        by_day: dict[str, list[dict]] = {}
+        try:
+            with ThreadPoolExecutor(max_workers=min(6, len(codes)), thread_name_prefix='sina5m') as pool:
+                for rows in pool.map(_fetch_one, codes):
+                    for d_iso, rec in rows:
+                        by_day.setdefault(d_iso, []).append(rec)
+        except Exception as err:
+            _log.warning('Sina 5m fetch failed: %s', err)
+            return None
+        if not by_day:
+            return None
+        # Refresh intraday cache every 60s during session, 10 min after close.
+        now_cn = datetime.now(_SHANGHAI)
+        ttl = 60.0 if (time(9, 25) <= now_cn.time() <= time(15, 10)) else 600.0
+        _SINA_5M_CACHE[key] = (now_ts + ttl, by_day)
+        return by_day.get(day)
 
 _MACRO_KEYWORDS = (
     'fed', 'fomc', 'rate', 'cut', 'hike', 'recession', 'inflation', 'cpi', 'gdp',

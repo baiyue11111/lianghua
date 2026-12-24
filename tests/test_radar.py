@@ -734,87 +734,90 @@ class FedRadarTests(unittest.TestCase):
 
 
 class NationalTeamDirectionAndBarTests(unittest.TestCase):
-    """Directional entry/exit confidence scoring, summary_only scan, and turnover bar metadata."""
+    """Waveform (impulse rescue vs rectangular TWAP exit), SSE shares, and turnover bar metadata."""
 
-    def test_bvc_intraday_and_fusion_distinguish_entry_exit_and_quiet(self):
-        from collect.intraday import analyse, score_national_team
+    def test_waveform_and_fusion_separate_down_day_rescue_entry_from_rectangular_exit(self):
+        from collect.intraday import analyse, compute_waveform_regimes, score_national_team
 
-        # 1. Buying burst (afternoon surge lifting price with positive BVC & VWAP)
+        # 1. Down-day panic rescue spike: market falls -2.3%, sharp volume impulse + afternoon burst + SSE creation.
+        #    MUST be classified as ENTRY (buying support), NEVER exit!
+        spike_series = [100e8] * 55 + [105e8, 95e8, 110e8, 90e8, 360e8]
+        wf_spike = compute_waveform_regimes(spike_series)
+        self.assertEqual(wf_spike[-1]['waveform'], 'impulse')
+        self.assertGreater(wf_spike[-1]['impulse_score'], 0.6)
+
         amounts = [1e8] * 48
-        opens, highs, lows, closes, vols = [], [], [], [], []
+        opens, closes, vols = [], [], []
         p = 4.00
         for i in range(48):
-            if 36 <= i < 42:
-                amounts[i] = 12e8
-                o, c = p, p * 1.004
-                h, l = c * 1.001, o * 0.999
+            if 38 <= i < 42:
+                amounts[i] = 15e8
+                o, c = p, p * 0.999  # even slightly down during panic absorption
             else:
-                o, c = p, p * 0.9997
-                h, l = max(o, c) * 1.0005, min(o, c) * 0.9995
-            opens.append(o); highs.append(h); lows.append(l); closes.append(c); vols.append(amounts[i] / c)
+                o, c = p, p * 0.9994
+            opens.append(o); closes.append(c); vols.append(amounts[i] / c)
             p = c
-        buy_r = analyse(amounts, opens=opens, highs=highs, lows=lows, closes=closes, volumes=vols)
-        self.assertTrue(buy_r['burst'])
-        self.assertEqual(buy_r['flow_direction'], 'entry')
-        self.assertGreater(buy_r['flow_score'], 0.3)
-        self.assertEqual(buy_r['bar_signs'][37], 1)
-        self.assertIsNotNone(buy_r['vwap'][-1])
+        intra_r = analyse(amounts, opens=opens, closes=closes, volumes=vols)
+        self.assertTrue(intra_r['burst'])
+        self.assertTrue(intra_r['afternoon_burst'])
+        self.assertIsNotNone(intra_r['vwap'][-1])
 
-        buy_daily = {
-            'active_count': 6, 'scored': 12, 'total_all_amount': 800e8, 'baseline_all_amount': 350e8,
-            'funds': [{'amount': 120e8, 'baseline': 50e8, 'ratio': 2.4, 'year_pct': 0.96,
-                       'active': True, 'clv': 0.72, 'intraday_return': 0.015, 'return_pct': 0.012, 'ret_20d': -0.06}] * 6,
+        rescue_daily = {
+            'active_count': 6, 'scored': 12, 'total_all_amount': 890e8, 'baseline_all_amount': 500e8,
+            'basket_return': -0.0228, 'waveform_info': wf_spike[-1],
+            'funds': [{'amount': 150e8, 'baseline': 60e8, 'ratio': 2.5, 'year_pct': 0.96,
+                       'active': True, 'ret_20d': -0.05}] * 6,
         }
-        buy_intra = {
+        rescue_intra = {
             'burst_count': 6, 'scored_count': 12, 'min_breadth': 5, 'signal': True,
-            'items': [{'amount': 100e8, 'residual_share': 0.28, 'flow_score': buy_r['flow_score'],
-                       'window': [36, 39]}] * 6,
+            'items': [{'amount': 100e8, 'residual_share': 0.26, 'afternoon_burst': True, 'window': [38, 41]}] * 6,
         }
-        j_buy = score_national_team(buy_daily, buy_intra, min_breadth=5)
-        self.assertEqual(j_buy['direction'], 'entry')
-        self.assertEqual(j_buy['entry_confidence'] + j_buy['exit_confidence'] + j_buy['neutral_confidence'], 100)
-        self.assertGreaterEqual(j_buy['entry_confidence'], 70)
-        self.assertGreater(j_buy['entry_confidence'], j_buy['exit_confidence'] + 40)
-        self.assertIn('进场', j_buy['verdict_label'])
+        rescue_shares = {'delta_1d_yi': 72.2, 'delta_5d_yi': 95.0, 'est_rmb_1d_yi': 260.0}
+        # Even WITHOUT SSE shares (down-day spike + afternoon burst alone) -> ENTRY, not exit!
+        j_rescue_no_share = score_national_team(rescue_daily, rescue_intra, min_breadth=5)
+        self.assertEqual(j_rescue_no_share['direction'], 'entry')
+        self.assertGreaterEqual(j_rescue_no_share['entry_confidence'], 70)
+        self.assertLessEqual(j_rescue_no_share['exit_confidence'], 15)
+        # WITH official SSE share creation (+72.2 亿份) -> very high confidence ENTRY!
+        j_rescue = score_national_team(rescue_daily, rescue_intra, rescue_shares, min_breadth=5)
+        self.assertEqual(j_rescue['direction'], 'entry')
+        self.assertEqual(j_rescue['entry_confidence'] + j_rescue['exit_confidence'] + j_rescue['neutral_confidence'], 100)
+        self.assertGreaterEqual(j_rescue['entry_confidence'], 85)
+        self.assertIn('进场', j_rescue['verdict_label'])
 
-        # 2. Selling / distribution burst (rally fade under heavy volume)
-        s_opens, s_highs, s_lows, s_closes, s_vols = [], [], [], [], []
-        p = 4.20
-        for i in range(48):
-            if 36 <= i < 42:
-                o, c = p, p * 0.995
-                h, l = o * 1.001, c * 0.999
-            else:
-                o, c = p, p * 1.0002
-                h, l = max(o, c) * 1.0005, min(o, c) * 0.9995
-            s_opens.append(o); s_highs.append(h); s_lows.append(l); s_closes.append(c); s_vols.append(amounts[i] / c)
-            p = c
-        sell_r = analyse(amounts, opens=s_opens, highs=s_highs, lows=s_lows, closes=s_closes, volumes=s_vols)
-        self.assertTrue(sell_r['burst'])
-        self.assertEqual(sell_r['flow_direction'], 'exit')
-        self.assertLess(sell_r['flow_score'], -0.3)
-        self.assertEqual(sell_r['bar_signs'][37], -1)
+        # 2. Multi-week rectangular TWAP exit plateau: 12 consecutive flat elevated days (1.9x-2.3x, CV < 0.15)
+        #    on an elevated market, uniform intraday (no panic spike) + steady SSE share shrinkage.
+        plateau_series = [100e8] * 55 + [210e8, 225e8, 195e8, 205e8, 215e8, 200e8, 220e8, 210e8, 205e8, 218e8, 208e8, 212e8]
+        wf_plat = compute_waveform_regimes(plateau_series)
+        self.assertEqual(wf_plat[-1]['waveform'], 'plateau')
+        self.assertLess(wf_plat[-1]['cv_10d'], 0.15)
+        self.assertGreaterEqual(wf_plat[-1]['plateau_days'], 10)
+        self.assertGreater(wf_plat[-1]['plateau_score'], 0.7)
 
-        sell_daily = {
-            'active_count': 7, 'scored': 12, 'total_all_amount': 900e8, 'baseline_all_amount': 350e8,
-            'funds': [{'amount': 130e8, 'baseline': 50e8, 'ratio': 2.6, 'year_pct': 0.98,
-                       'active': True, 'clv': -0.78, 'intraday_return': -0.018, 'return_pct': -0.012, 'ret_20d': 0.12}] * 7,
+        exit_daily = {
+            'active_count': 2, 'scored': 12, 'total_all_amount': 212e8, 'baseline_all_amount': 205e8,
+            'basket_return': 0.004, 'waveform_info': wf_plat[-1],
+            'funds': [{'amount': 35e8, 'baseline': 33e8, 'ratio': 1.06, 'year_pct': 0.78,
+                       'active': False, 'ret_20d': 0.08}] * 12,
         }
-        sell_intra = {
-            'burst_count': 6, 'scored_count': 12, 'min_breadth': 5, 'signal': True,
-            'items': [{'amount': 110e8, 'residual_share': 0.26, 'flow_score': sell_r['flow_score'],
-                       'window': [36, 39]}] * 6,
-        }
-        j_sell = score_national_team(sell_daily, sell_intra, min_breadth=5)
-        self.assertEqual(j_sell['direction'], 'exit')
-        self.assertEqual(j_sell['entry_confidence'] + j_sell['exit_confidence'] + j_sell['neutral_confidence'], 100)
-        self.assertGreaterEqual(j_sell['exit_confidence'], 70)
-        self.assertGreater(j_sell['exit_confidence'], j_sell['entry_confidence'] + 40)
-        self.assertIn('离场', j_sell['verdict_label'])
+        exit_intra = {'burst_count': 1, 'scored_count': 12, 'min_breadth': 5, 'signal': False, 'items': []}
+        # Offline (pure rectangular plateau + uniform intraday, no shares) -> EXIT!
+        j_exit_no_share = score_national_team(exit_daily, exit_intra, min_breadth=5)
+        self.assertEqual(j_exit_no_share['direction'], 'exit')
+        self.assertGreaterEqual(j_exit_no_share['exit_confidence'], 60)
+        self.assertGreater(j_exit_no_share['exit_confidence'], j_exit_no_share['entry_confidence'] + 35)
+        # With SSE share redemption (-65 亿份 over 5d) -> high-confidence EXIT!
+        j_exit = score_national_team(exit_daily, exit_intra, {'delta_1d_yi': -22.0, 'delta_5d_yi': -85.0}, min_breadth=5)
+        self.assertEqual(j_exit['direction'], 'exit')
+        self.assertEqual(j_exit['entry_confidence'] + j_exit['exit_confidence'] + j_exit['neutral_confidence'], 100)
+        self.assertGreaterEqual(j_exit['exit_confidence'], 80)
+        self.assertIn('离场', j_exit['verdict_label'])
 
-        # 3. Quiet day
+        # 3. Quiet day -> neutral / 观望 >= 85%
+        quiet_wf = compute_waveform_regimes([100e8] * 60)[-1]
         quiet = score_national_team(
-            {'active_count': 0, 'scored': 12, 'total_all_amount': 200e8, 'baseline_all_amount': 210e8, 'funds': []},
+            {'active_count': 0, 'scored': 12, 'total_all_amount': 100e8, 'baseline_all_amount': 100e8,
+             'waveform_info': quiet_wf, 'funds': []},
             {'burst_count': 0, 'scored_count': 12, 'min_breadth': 5, 'signal': False, 'items': []},
         )
         self.assertEqual(quiet['direction'], 'neutral')
