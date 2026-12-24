@@ -403,6 +403,7 @@ class Views:
             return self._console_cache[1]
         unknown = 0
         invalid = 0
+        latest_day = None
         tables = [t for t in self._tables('daily', observed=True)
                   if {'open', 'high', 'low', 'close', 'tradestatus'} <= self._columns(self._source((t,)))]
         if tables:
@@ -412,28 +413,45 @@ class Views:
             prices = ('open', 'high', 'low', 'close')
             inv_expr = (' OR '.join(f'{self._name(n)} IS NULL OR {self._name(n)} <= 0' for n in prices)
                         + ' OR high < low') if set(prices) <= columns else 'false'
+            date_col = self._column('date', columns) if 'date' in columns else None
+            max_expr = f", max({date_col}) AS latest_day" if date_col else ""
             row = self._rows(
                 f"SELECT count(*) FILTER (WHERE {status} IS NULL AND coalesce({volume},0)=0 AND coalesce({amount},0)=0) AS unknown, "
-                f"count(*) FILTER (WHERE {inv_expr}) AS invalid FROM {source}"
+                f"count(*) FILTER (WHERE {inv_expr}) AS invalid{max_expr} FROM {source}"
             )[0]
             unknown = int(row.get('unknown') or 0)
             invalid = int(row.get('invalid') or 0)
+            if row.get('latest_day') is not None:
+                latest_day = str(row['latest_day'])[:10]
         issues = unknown + invalid
+        stale_days = None
+        if latest_day:
+            try:
+                stale_days = (date.today() - date.fromisoformat(latest_day)).days
+            except ValueError:
+                stale_days = None
         if issues > 0:
             level = 'error'
             summary = f'发现 {issues} 行日线异常（停牌状态缺失 {unknown} 行），可在数据中心修复'
+        elif stale_days is not None and stale_days >= 5:
+            level = 'warn'
+            summary = f'日线行情滞后 {stale_days} 天（最新仅至 {latest_day}），请检查采集源'
         else:
             level = 'ok'
-            summary = '全库日线完整，无交易状态或价格异常'
+            water = f' · 数据水位 {latest_day}' if latest_day else ''
+            summary = f'全库日线完整，无交易状态或价格异常{water}'
+        facts = [
+            {'label': '停牌状态缺失', 'value': unknown},
+            {'label': '异常价格行', 'value': invalid},
+        ]
+        if latest_day:
+            facts.append({'label': '数据水位', 'value': latest_day})
         card = [{
             'key': 'data',
             'label': '数据质量 · 完整性',
             'level': level,
             'summary': summary,
-            'facts': [
-                {'label': '停牌状态缺失', 'value': unknown},
-                {'label': '异常价格行', 'value': invalid},
-            ],
+            'facts': facts,
             'events': [],
             'detail': 'data.check',
         }]

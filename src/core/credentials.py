@@ -36,6 +36,38 @@ PROVIDERS: tuple[dict[str, str], ...] = (
         "docs_url": "https://tushare.pro/user/token",
         "placeholder": "粘贴 Tushare Pro Token",
     },
+    {
+        "id": "feishu_app_id",
+        "name": "飞书应用 App ID",
+        "env_var": "FEISHU_APP_ID",
+        "description": "飞书企业自建应用 App ID（cli_xxx），用于官方 WebSocket 长连接实时推送、卡片按钮与远程 AI 修复。",
+        "docs_url": "https://open.feishu.cn/app",
+        "placeholder": "例如 cli_a1b2c3d4e5f6...",
+    },
+    {
+        "id": "feishu_app_secret",
+        "name": "飞书应用 App Secret",
+        "env_var": "FEISHU_APP_SECRET",
+        "description": "飞书企业自建应用密钥，配合 App ID 建立长连接并发送交互卡片。",
+        "docs_url": "https://open.feishu.cn/app",
+        "placeholder": "粘贴飞书 App Secret",
+    },
+    {
+        "id": "feishu_target_id",
+        "name": "飞书通知接收 ID（群/个人）",
+        "env_var": "FEISHU_TARGET_ID",
+        "description": "接收成交、告警与新策略卡片的飞书群 chat_id（oc_xxx）或个人 open_id（ou_xxx）；首次给机器人发 /id 可自动获取。",
+        "docs_url": "https://open.feishu.cn/app",
+        "placeholder": "oc_xxx（群）或 ou_xxx（私聊）",
+    },
+    {
+        "id": "feishu_allowed_open_id",
+        "name": "飞书允许操作者 Open ID（安全白名单）",
+        "env_var": "FEISHU_ALLOWED_OPEN_ID",
+        "description": "允许点击卡片按钮或提交本机 AI 修复指令的飞书用户 open_id（多个用逗号分隔），防止他人误触发。",
+        "docs_url": "https://open.feishu.cn/app",
+        "placeholder": "ou_xxx（首次私聊机器人发 /id 可查看）",
+    },
 )
 _PROVIDER_BY_ID: dict[str, dict[str, str]] = {p["id"]: p for p in PROVIDERS}
 

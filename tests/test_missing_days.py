@@ -200,6 +200,37 @@ class MissingDaysTests(unittest.TestCase):
         self.assertFalse(coverage['complete'])
         self.assertEqual(coverage['sessions'], tuple(SESSIONS))
 
+    def test_missing_days_ignores_nullable_valuation_fields_when_status_is_present(self):
+        # Suspended / pre-revenue sessions legitimately have NULL turn/peTTM while tradestatus & isST are present.
+        self.data.put_rows('fx_factors', [
+            {'code': 'sh.600000', 'date': '2025-01-02', 'tradestatus': 0.0, 'isST': 0.0, 'turn': None, 'peTTM': None},
+        ], keys=('code', 'date'), types={'tradestatus': 'DOUBLE', 'isST': 'DOUBLE', 'turn': 'DOUBLE', 'peTTM': 'DOUBLE'})
+        self.data.bind('fx_factors', 'bars', 'lake:fx_factors')
+        factor_source = {
+            'id': 'daily_factors', 'storage_id': 'fx_factors', 'dataset_id': 'fx',
+            'data_type': 'daily_factors', 'method': 'daily',
+            'fields': ['tradestatus', 'isST', 'turn', 'peTTM'],
+        }
+        missing = self.methods.missing_days(factor_source, ['sh.600000'], start='2025-01-02', end='2025-01-03')
+        self.assertEqual(missing, {'sh.600000': ['2025-01-03']})
+
+    def test_pending_days_treats_suspended_bars_and_sidecar_tradestatus_zero_as_covered(self):
+        # 1) Stored bar with tradestatus=0 and NULL volume/amount is an observed suspension, not a missing bar.
+        self.data.put_rows('fx_bars', [
+            {'code': 'sh.600000', 'date': '2025-01-03', 'open': 10.0, 'high': 10.0, 'low': 10.0,
+             'close': 10.0, 'volume': None, 'amount': None, 'tradestatus': 0.0},
+        ], keys=('code', 'date'), types={'tradestatus': 'DOUBLE', 'open': 'DOUBLE', 'high': 'DOUBLE',
+                                         'low': 'DOUBLE', 'close': 'DOUBLE', 'volume': 'DOUBLE', 'amount': 'DOUBLE'})
+        # 2) Sidecar fx_factors marking 2025-01-07 as tradestatus=0 excludes it from daily pending_days.
+        self.data.put_rows('fx_factors', [
+            {'code': 'sh.600000', 'date': '2025-01-07', 'tradestatus': 0.0, 'isST': 0.0},
+        ], keys=('code', 'date'), types={'tradestatus': 'DOUBLE', 'isST': 'DOUBLE'})
+        self.data.bind('fx_factors', 'bars', 'lake:fx_factors')
+        daily_src = {**self.source, 'data_type': 'daily', 'fields': ['open', 'high', 'low', 'close', 'volume', 'amount']}
+        pending = self.methods.pending_days(daily_src, ['sh.600000'], start='2025-01-02', end='2025-01-08')
+        # 2025-01-03 (suspended bar in bars) and 2025-01-07 (suspended in fx_factors) are excluded; only 2025-01-08 remains.
+        self.assertEqual(pending, {'sh.600000': ['2025-01-08']})
+
 
 class LatestRequestTests(unittest.TestCase):
     """What ``latest`` asks the provider for, given a difference set."""

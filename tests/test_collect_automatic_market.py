@@ -1211,6 +1211,66 @@ class AutomaticMarketTests(unittest.TestCase):
         facts = {item['label']: item['value'] for item in self.collect.console()[0]['facts']}
         self.assertNotIn('进度停滞', facts)
 
+    def test_sources_validate_delay_seconds_and_checked_in_seed_registry(self):
+        import json
+        from pathlib import Path
+        seed = json.loads((Path(__file__).resolve().parents[1] / 'data' / 'source' / 'registry' / 'sources.json').read_text())
+        for item in seed.get('sources', []):
+            Sources._validate(item)
+        by_id = {item['id']: item for item in seed.get('sources', [])}
+        self.assertEqual(by_id['daily_factors']['storage_id'], 'cn_a_factors')
+        self.assertEqual(by_id['daily_factors']['fallback'], ['tencent_daily_factors'])
+        self.assertEqual(by_id['tencent_daily_factors']['storage_id'], 'cn_a_factors')
+        self.assertEqual(by_id['etf_core_daily']['fallback'], ['etf_daily'])
+        self.assertNotEqual(by_id['daily_factors']['storage_id'], by_id['daily']['storage_id'])
+        self.assertEqual(by_id['daily_factors']['delay_seconds'], 10800)
+        for market in seed.get('markets', []):
+            if market.get('scope') in ('CN_A', 'CN_A_SH_SZ'):
+                self.assertIn('daily_baostock', market['collect']['default'])
+        valid = {'id': 'idx_delayed', 'name': 'Delayed', 'method': 'daily',
+                 'frequency': 'daily', 'defaults': {}, 'delay_seconds': 10800}
+        Sources._validate(valid)
+        for bad in (-1, '10800', True):
+            with self.assertRaises(TypeError):
+                Sources._validate({**valid, 'delay_seconds': bad})
+
+    def test_job_persistence_and_market_status_bound_large_failure_lists(self):
+        many = [{'code': f'sh.60{i:04d}', 'error': 'x' * 60} for i in range(500)]
+        self.collect._save({
+            'job_id': 'huge_fail', 'source_id': 'stock_dividend', 'market': 'TEST',
+            'status': 'finished', 'outcome': 'partial', 'records': 10,
+            'failures': many, 'error': 'e' * 5000,
+            'started_at': datetime.now().isoformat(), 'finished_at': datetime.now().isoformat(),
+        })
+        saved = self.collect.status('huge_fail')
+        self.assertEqual(len(saved['failures']), 200)
+        self.assertEqual(saved['failure_count'], 500)
+        self.assertLessEqual(len(saved['error']), 1000)
+        self.collect._state('collection_schedules', 'market:TEST', {
+            'kind': 'market', 'market': 'TEST', 'enabled': False,
+            'targets': {'prices': {'source_id': 'stock_dividend', 'last_job_id': 'huge_fail',
+                                   'last_job_ids': ['huge_fail'], 'last_outcome': 'partial'}},
+        })
+        status = self.collect._market_status('TEST')
+        self.assertEqual(len(status['job']['failures']), 50)
+        self.assertEqual(status['job']['failure_count'], 500)
+        self.assertLessEqual(len(status['job']['error']), 1000)
+
+    def test_console_zero_coverage_pending_is_ok_not_warn(self):
+        from types import SimpleNamespace
+        self.collect._state('collection_schedules', 'market:TEST', {
+            'kind': 'market', 'market': 'TEST', 'enabled': True,
+            'targets': {'prices': {'source_id': 'daily', 'last_outcome': 'succeeded',
+                                   'coverage_pending': 0}},
+        })
+        self.collect._thread = SimpleNamespace(is_alive=lambda: True)
+        try:
+            card = self.collect.console()[0]
+        finally:
+            self.collect._thread = None
+        self.assertEqual(card['level'], 'ok')
+        self.assertNotIn('待补日线', {f['label'] for f in card['facts']})
+
 
 if __name__ == '__main__':
     unittest.main()

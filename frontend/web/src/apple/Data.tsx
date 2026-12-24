@@ -41,9 +41,41 @@ function factValue(value: string | number | null): string {
 
 const DRILLDOWN: Record<string, () => void> = {
   collection: () => go({name: 'market'}),
+  paper: () => go({name: 'paper'}),
   research: () => go({name: 'strategies', list: DEFAULT_LIST}),
   radar: () => go({name: 'radarTarget', target: 'daily'}),
+  runtime: () => go({name: 'settings', tab: 'service'}),
 };
+
+/** Top-level system health verdict derived strictly from the single SSE snapshot. */
+function HealthVerdict({modules}: {modules: ConsoleModule[]}) {
+  const subs = modules.filter(item => item.key !== 'service');
+  const errors = subs.filter(item => item.level === 'error');
+  const warns = subs.filter(item => item.level === 'warn');
+  const alerts = [...errors, ...warns];
+  const tone = errors.length > 0 ? 'error' : warns.length > 0 ? 'warn' : 'ok';
+  const headline = errors.length > 0
+    ? `系统存在 ${errors.length} 项异常${warns.length > 0 ? ` · ${warns.length} 项注意` : ''}`
+    : warns.length > 0
+      ? `系统有 ${warns.length} 项需要注意`
+      : `全系统运行正常 · ${subs.length}/${subs.length} 个子系统健康`;
+  return <div className={`console-verdict ${tone}`} role="status" aria-label="系统健康总览">
+    <div className="console-verdict-head">
+      <Lamp level={tone} />
+      <strong>{headline}</strong>
+    </div>
+    {alerts.length > 0 && <div className="console-verdict-list">
+      {alerts.map(item => {
+        const open = DRILLDOWN[item.key];
+        return <div className={`console-verdict-item ${item.level}`} key={item.key}>
+          <span className="console-verdict-mod">{item.label}</span>
+          <span className="console-verdict-msg">{item.summary}</span>
+          {open && <button className="btn sm" type="button" onClick={open}>查看</button>}
+        </div>;
+      })}
+    </div>}
+  </div>;
+}
 
 /** One log feed for the whole console. Events are history, not card property. */
 function LogPanel({events}: {events: ConsoleModule['events']}) {
@@ -248,6 +280,7 @@ export default function Data() {
       </span>} />
 
     {error && <Notice tone="error">{errorMessage(error)}</Notice>}
+    {state && <HealthVerdict modules={state.modules} />}
 
     <div className="console-layout">
       <div className="console-cards">

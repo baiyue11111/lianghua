@@ -15,13 +15,19 @@ from __future__ import annotations
 import json
 import re
 from datetime import date, datetime, timezone
-from math import isfinite
+from math import ceil, isfinite, sqrt
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 LEDGER = Path("data") / "paper" / "ledger.json"
+LIVE_LEDGER = Path("data") / "paper" / "live.json"
+ARENA_DIR = Path("data") / "paper" / "arenas"
+FROZEN_CONFIG_DIR = Path("data") / "paper" / "configs"
+RECONCILE_STATE = Path("data") / "paper" / "reconcile_state.json"
+FEISHU_HEARTBEAT = Path("data") / "paper" / "feishu_heartbeat.json"
 
 _ST_NAME_RE = re.compile(r"(?:^s?\*?(?:st|pt)|^退市|退$)", re.IGNORECASE)
+_ARENA_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
 
 def is_st_name(name: str | None) -> bool:
@@ -32,12 +38,33 @@ def is_st_name(name: str | None) -> bool:
     return bool(compact) and bool(_ST_NAME_RE.search(compact))
 
 
-def path(root: Path) -> Path:
-    return Path(root) / LEDGER
+def normalize_arena_id(raw: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "").strip()).strip("._-")
+    if not slug or not _ARENA_SLUG_RE.match(slug):
+        raise ValueError(f"invalid arena_id: {raw!r}")
+    return slug[:80]
 
 
-def _read(root: Path) -> dict | None:
-    target = path(root)
+def arena_ledger_id(arena_id: str) -> str:
+    return f"arena:{normalize_arena_id(arena_id)}"
+
+
+def path(root: Path, ledger_id: str | None = None) -> Path:
+    base = Path(root)
+    if ledger_id is None or ledger_id in ("", "default"):
+        return base / LEDGER
+    if ledger_id == "live":
+        return base / LIVE_LEDGER
+    if ledger_id.startswith("arena:"):
+        slug = ledger_id.split(":", 1)[1]
+        if not _ARENA_SLUG_RE.match(slug):
+            raise ValueError(f"invalid arena ledger_id: {ledger_id!r}")
+        return base / ARENA_DIR / f"{slug}.json"
+    raise ValueError(f"unsupported ledger_id: {ledger_id!r}")
+
+
+def _read(root: Path, ledger_id: str | None = None) -> dict | None:
+    target = path(root, ledger_id)
     if not target.exists():
         return None
     document = json.loads(target.read_text(encoding="utf-8"))
@@ -46,9 +73,9 @@ def _read(root: Path) -> dict | None:
     return document
 
 
-def _write(root: Path, document: dict) -> None:
+def _write(root: Path, document: dict, ledger_id: str | None = None) -> None:
     document["updated_at"] = datetime.now(timezone.utc).isoformat()
-    target = path(root)
+    target = path(root, ledger_id)
     target.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as stream:
         temp = Path(stream.name)
@@ -98,19 +125,73 @@ def _states(initial_cash: float, opening: str, trades: list[dict],
     return states
 
 
+def _row_nav(row: dict, baseline: float | None, default_units: float | None) -> float | None:
+    if isinstance(row.get("nav"), (int, float)) and isfinite(float(row["nav"])) and float(row["nav"]) > 0:
+        return float(row["nav"])
+    units = row.get("units", default_units)
+    eq = row.get("equity")
+    if isinstance(eq, (int, float)) and isinstance(units, (int, float)) and float(units) > 0:
+        return float(eq) / float(units)
+    if isinstance(eq, (int, float)) and baseline and baseline > 0:
+        return float(eq) / baseline
+    return None
+
+
 def _summary(document: dict) -> dict:
     rows = document["rows"]
     today = rows[-1] if rows else None
     previous = rows[-2] if len(rows) > 1 else None
     baseline = rows[0]["equity"] if rows else None
-    change = None if today is None or previous is None else today["equity"] - previous["equity"]
+    initial_cash = document.get("initial_cash")
+    units = document.get("units")
+    cashflows = list(document.get("cashflows") or ())
+    net_cf = sum(float(cf.get("amount") or 0.0) for cf in cashflows)
+    net_invested = (float(initial_cash) + net_cf) if isinstance(initial_cash, (int, float)) else (
+        float(baseline) + net_cf if isinstance(baseline, (int, float)) else None
+    )
+    today_nav = _row_nav(today, baseline, units) if today else None
+    prev_nav = _row_nav(previous, baseline, units) if previous else None
+    first_nav = _row_nav(rows[0], baseline, units) if rows else None
+    # Daily return uses TWR NAV when cashflows are present so deposits/withdrawals never distort return.
+    today_cf = sum(float(cf.get("amount") or 0.0) for cf in cashflows if today and _day(str(cf.get("at") or "")) == today["at"])
+    change = None if today is None or previous is None else (today["equity"] - previous["equity"] - today_cf)
+    if cashflows and today_nav is not None and prev_nav is not None and prev_nav > 0:
+        change_pct = today_nav / prev_nav - 1.0
+    elif change is not None and previous and previous["equity"]:
+        change_pct = change / previous["equity"]
+    else:
+        change_pct = None
+    if cashflows and today_nav is not None and first_nav is not None and first_nav > 0:
+        since_start_pct = today_nav / first_nav - 1.0
+    else:
+        since_start_pct = None if not baseline or today is None else today["equity"] / baseline - 1.0
+    total_pnl = (float(today["equity"]) - net_invested) if (today is not None and net_invested is not None) else None
+    mode = str(document.get("mode") or ("live" if document.get("ledger_id") == "live" else "arena" if document.get("arena_id") else "paper"))
+    status = str(document.get("status") or document.get("arena_status") or ("active" if document.get("config") else "standby"))
     return {
+        "ledger_id": document.get("ledger_id"),
+        "mode": mode,
+        "arena_id": document.get("arena_id"),
+        "label": document.get("label"),
+        "status": status,
+        "idle_policy": document.get("idle_policy"),
         "config": document.get("config"),
         "strategy": document.get("strategy"),
+        "strategies": _doc_strategies(document),
         "created_at": document.get("created_at"),
         "paper_start": document.get("paper_start"),
-        "initial_cash": document.get("initial_cash"),
+        "strategy_started_at": document.get("strategy_started_at"),
+        "promoted_from": document.get("promoted_from"),
+        "pending_promotion": document.get("pending_promotion"),
+        "backtest_meta": document.get("backtest_meta"),
+        "initial_cash": initial_cash,
         "baseline": baseline,
+        "units": units,
+        "nav": today_nav,
+        "twr_pct": since_start_pct,
+        "net_invested": net_invested,
+        "total_pnl": total_pnl,
+        "cashflows": cashflows,
         "rows": rows,
         "plan": document.get("plan"),
         "session": document.get("session"),
@@ -118,29 +199,37 @@ def _summary(document: dict) -> dict:
             "at": today["at"], "equity": today["equity"], "run_id": today.get("run_id"),
             "trades": list(today.get("trades") or ()),
             "cash": today.get("cash"), "positions": dict(today.get("positions") or {}),
+            "cost_basis": dict(today.get("cost_basis") or {}),
+            "closing_marks": dict(today.get("closing_marks") or {}),
+            "nav": today_nav, "units": today.get("units", units),
         },
-        "previous": None if previous is None else {"at": previous["at"], "equity": previous["equity"]},
+        "previous": None if previous is None else {"at": previous["at"], "equity": previous["equity"], "nav": prev_nav},
         "change": change,
-        "change_pct": None if change is None or not previous["equity"] else change / previous["equity"],
-        "since_start_pct": None if not baseline else today["equity"] / baseline - 1.0,
+        "change_pct": change_pct,
+        "since_start_pct": since_start_pct,
         "days": len(rows),
     }
 
 
-def report(root: Path) -> dict:
+def report(root: Path, *, ledger_id: str | None = None) -> dict:
     """账本的当前状态；还没开户时返回一份空账本，而不是报错。"""
-    document = _read(root)
+    document = _read(root, ledger_id)
     if document is None:
-        return {"config": None, "strategy": None, "created_at": None, "paper_start": None,
-                "initial_cash": None, "baseline": None, "rows": [], "today": None, "plan": None,
-                "session": None, "previous": None, "change": None, "change_pct": None,
-                "since_start_pct": None, "days": 0}
+        return {"ledger_id": ledger_id, "mode": "live" if ledger_id == "live" else "arena" if (ledger_id or "").startswith("arena:") else "paper",
+                "arena_id": None, "label": None, "status": "standby", "idle_policy": None,
+                "config": None, "strategy": None, "strategies": [], "created_at": None, "paper_start": None,
+                "strategy_started_at": None, "promoted_from": None, "pending_promotion": None,
+                "backtest_meta": None, "initial_cash": None, "baseline": None, "units": None, "nav": None,
+                "twr_pct": None, "net_invested": None, "total_pnl": None, "cashflows": [],
+                "rows": [], "today": None, "plan": None, "session": None, "previous": None,
+                "change": None, "change_pct": None, "since_start_pct": None, "days": 0}
     return _summary(document)
 
 
 def record(root: Path, *, config: str, strategy: str, start: str, run_id: str, last_at: str,
            final_equity: float, equity: list[dict], initial_cash: float | None = None,
-           trades: list[dict] | None = None, plan: dict | None = None) -> dict:
+           trades: list[dict] | None = None, plan: dict | None = None,
+           ledger_id: str | None = None) -> dict:
     """把一次回放里 ``start`` 之后（含）的每一天写进账本；同一天不写第二行。
 
     ``start`` 是这段记录的起点，也是回放的起点：开户时它就是今天，所以第一天
@@ -163,12 +252,14 @@ def record(root: Path, *, config: str, strategy: str, start: str, run_id: str, l
         trade_day = _day(str(trade.get("trade_date") or ""))
         if trade_day:
             day_trades.setdefault(trade_day, []).append(dict(trade))
-    document = _read(root)
+    document = _read(root, ledger_id)
     if document is None:
         document = {"config": config, "strategy": strategy,
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "paper_start": opening, "initial_cash": initial_cash,
                     "rows": [], "version": 2}
+        if ledger_id:
+            document["ledger_id"] = ledger_id
     elif document.get("config") != config:
         raise ValueError(f"paper ledger already frozen on {document.get('config')}; "
                          "freeze a new method by using a new ledger")
@@ -181,7 +272,7 @@ def record(root: Path, *, config: str, strategy: str, start: str, run_id: str, l
     if any(row["at"] == at for row in rows):
         if plan is not None:
             document["plan"] = plan
-            _write(root, document)
+            _write(root, document, ledger_id)
         return _summary(document)
     seen = {row["at"] for row in rows}
     if rows and at < rows[-1]["at"]:
@@ -190,6 +281,9 @@ def record(root: Path, *, config: str, strategy: str, start: str, run_id: str, l
     for point in equity:
         days.append(_day(str(point["at"])))
     opening_cash = float(initial_cash) if initial_cash is not None else value
+    units = float(document.get("units") or opening_cash)
+    if document.get("mode") == "live" and not document.get("units"):
+        document["units"] = units
     states = _states(opening_cash, opening, list(trades or ()), sorted(set(days)))
     for point in equity:
         day = _day(str(point["at"]))
@@ -201,6 +295,9 @@ def record(root: Path, *, config: str, strategy: str, start: str, run_id: str, l
         state = states.get(day) or {"cash": opening_cash, "positions": {}}
         row = {"at": day, "equity": equity_value, "cash": state["cash"],
                "positions": state["positions"], "run_id": run_id if day == at else None}
+        if document.get("units"):
+            row["units"] = units
+            row["nav"] = equity_value / units
         if day_trades.get(day):
             row["trades"] = day_trades[day]
         rows.append(row)
@@ -209,6 +306,9 @@ def record(root: Path, *, config: str, strategy: str, start: str, run_id: str, l
         state = states.get(at) or {"cash": opening_cash, "positions": {}}
         row = {"at": at, "equity": value, "cash": state["cash"],
                "positions": state["positions"], "run_id": run_id}
+        if document.get("units"):
+            row["units"] = units
+            row["nav"] = value / units
         if day_trades.get(at):
             row["trades"] = day_trades[at]
         rows.append(row)
@@ -216,20 +316,20 @@ def record(root: Path, *, config: str, strategy: str, start: str, run_id: str, l
     document["rows"] = sorted(rows, key=lambda row: row["at"])
     if plan is not None:
         document["plan"] = plan
-    _write(root, document)
+    _write(root, document, ledger_id)
     return _summary(document)
 
 
-def save_plan(root: Path, plan: dict) -> None:
-    document = _read(root)
+def save_plan(root: Path, plan: dict, *, ledger_id: str | None = None) -> None:
+    document = _read(root, ledger_id)
     if not document or plan["as_of"] != document["rows"][-1]["at"]:
         raise ValueError("plan date differs from the latest account")
     document["plan"] = plan
-    _write(root, document)
+    _write(root, document, ledger_id)
 
 
-def append_close(root, row, plan):
-    document = _read(root)
+def append_close(root, row, plan, *, ledger_id: str | None = None):
+    document = _read(root, ledger_id)
     if not document:
         raise ValueError("close differs from the saved order session")
     session = document.get("session")
@@ -244,19 +344,24 @@ def append_close(root, row, plan):
         document.pop("plan", None)
     if from_session:
         document.pop("session", None)
-    document["rows"].append({**row, "executed_plan": plan})
-    _write(root, document)
+    enriched = {**row, "executed_plan": plan}
+    units = document.get("units")
+    if isinstance(units, (int, float)) and float(units) > 0:
+        enriched["units"] = float(units)
+        enriched["nav"] = float(row["equity"]) / float(units)
+    document["rows"].append(enriched)
+    _write(root, document, ledger_id)
 
 
-def note_failure(root, day, error):
-    document = _read(root)
+def note_failure(root, day, error, *, ledger_id: str | None = None):
+    document = _read(root, ledger_id)
     plan = active_plan(document or {})
     if not plan or plan["next_session"] != day:
         return
     incidents = plan.setdefault("incidents", [])
     if not incidents or incidents[-1]["error"] != error:
         incidents.append({"at": datetime.now(timezone.utc).isoformat(), "error": error})
-        _write(root, document)
+        _write(root, document, ledger_id)
 
 
 def active_plan(book):
@@ -292,8 +397,8 @@ def due_close(book, now):
     return None
 
 
-def expire_orders(root, now):
-    document = _read(root)
+def expire_orders(root, now, *, ledger_id: str | None = None):
+    document = _read(root, ledger_id)
     plan = active_plan(document or {})
     if not plan or not plan.get("submission") or now.isoformat()[:19] < plan["next_session"] + "T15:00:00":
         return
@@ -302,7 +407,7 @@ def expire_orders(root, now):
         session = start_session(document, plan, now)
     session["cancelled"].extend({**o, "reason": "day_expired", "expired_at": now.isoformat()}
                                 for o in session.pop("pending", []))
-    _write(root, document)
+    _write(root, document, ledger_id)
 
 
 def start_session(document, plan, now):
@@ -371,6 +476,53 @@ def _execute(previous, orders, rules, limits, signal_day, trade_day, bars, prev_
     return account, session_exec, fills
 
 
+_VOLATILE_CHECKED: dict[tuple[str, str, str, str], datetime] = {}
+_MAX_ORDER_EVENTS = 20
+_STALE_FEED_SEC = 120.0
+
+
+def compact_plan_events(document: dict) -> int:
+    """Deduplicate flapping quote-freshness events in historical rows without altering fills or NAV."""
+    removed = 0
+    for row in document.get("rows") or ():
+        plan = row.get("executed_plan")
+        if not isinstance(plan, dict) or not isinstance(plan.get("events"), list):
+            continue
+        events = plan["events"]
+        if len(events) <= _MAX_ORDER_EVENTS:
+            continue
+        kept: list[dict] = []
+        per_order: dict[str, int] = {}
+        last_key: dict[str, tuple[str, int]] = {}
+        for ev in events:
+            oid = str(ev.get("order_id") or ev.get("symbol") or "")
+            reason = str(ev.get("reason") or "")
+            shares = int(ev.get("shares") or 0)
+            prev = last_key.get(oid)
+            # Collapse back-and-forth no_fresh_opposite_quote flapping when shares did not change
+            if prev is not None and prev[1] == shares and reason == "no_fresh_opposite_quote" and prev[0] in (
+                "limit_not_marketable", "insufficient_book_depth", "partially_filled",
+            ):
+                continue
+            if prev == (reason, shares):
+                continue
+            cnt = per_order.get(oid, 0)
+            if cnt >= _MAX_ORDER_EVENTS:
+                continue
+            kept.append(ev)
+            per_order[oid] = cnt + 1
+            last_key[oid] = (reason, shares)
+        removed += len(events) - len(kept)
+        plan["events"] = kept
+    return removed
+
+
+def _record_checked(cache_key: tuple[str, str, str, str], stamp: datetime) -> None:
+    if len(_VOLATILE_CHECKED) >= 512:
+        _VOLATILE_CHECKED.clear()
+    _VOLATILE_CHECKED[cache_key] = stamp
+
+
 def execute_open_quotes(
     root: Path,
     *,
@@ -382,13 +534,14 @@ def execute_open_quotes(
     quotes: dict[str, dict],
     now: datetime | None = None,
     exclude_st: bool = False,
+    ledger_id: str | None = None,
 ) -> dict:
     """Reserve day orders and match their remaining shares against later quotes."""
     from decimal import Decimal
     from zoneinfo import ZoneInfo
     from protocol import Bar, Side, _json_value
 
-    document = _read(root)
+    document = _read(root, ledger_id)
     if not document or not document.get("rows"):
         raise ValueError("paper ledger has not been opened")
     plan = active_plan(document)
@@ -430,7 +583,7 @@ def execute_open_quotes(
         if not all(quote_time(quotes.get(o["symbol"]), current_now) for o in orders):
             if not plan.get("waiting_since"):
                 plan["waiting_since"] = current_now.isoformat()
-                _write(root, document)
+                _write(root, document, ledger_id)
             if (current_now - datetime.fromisoformat(plan["waiting_since"])).total_seconds() < 15:
                 return _summary(document)
         cash = prev_cash
@@ -470,7 +623,7 @@ def execute_open_quotes(
         plan["submission"] = {"at": current_now.isoformat(), "orders": accepted,
                               "reference": reference, "amount20": amount20, "volume20": volume20,
                               "reserved_cash": str(prev_cash - cash), "cancelled": cancelled}
-        _write(root, document)
+        _write(root, document, ledger_id)
         return _summary(document)
 
     from copy import copy
@@ -498,28 +651,41 @@ def execute_open_quotes(
         if q.get("date") == day and q.get("previous_close"):
             closes[sym] = q["previous_close"]
             marks[sym] = Decimal(str(q.get("price") or closes[sym]))
-    updated = not existing
+    durable_change = not existing
     levels = session["levels"]
     previous_reasons = {o["order_id"]: o.get("reason") for o in session["pending"]}
+    root_key = str(root)
+    lid_key = str(ledger_id or "")
     for order in list(session["pending"]):
         sym, side = order["symbol"], order["side"]
+        oid = order["order_id"]
+        ckey = (root_key, lid_key, day, oid)
+        last_checked = _VOLATILE_CHECKED.get(ckey) or datetime.fromisoformat(order.get("checked_at", submission["at"]))
         q = quotes.get(sym)
         stamp = quote_time(q, current_now)
         if not stamp:
-            if order.get("reason") != "no_fresh_opposite_quote":
+            cur_reason = order.get("reason")
+            stale_sec = (current_now - last_checked).total_seconds()
+            # Hysteresis: only mark no_fresh_opposite_quote on initial wait ("working") or a truly dead feed (>120s),
+            # never flipping back and forth on quiet stocks that simply didn't print a tick in 10 seconds.
+            if cur_reason in (None, "working") or (cur_reason != "no_fresh_opposite_quote" and stale_sec > _STALE_FEED_SEC):
                 order["reason"] = "no_fresh_opposite_quote"
-                updated = True
+                durable_change = True
             continue
-        if stamp <= datetime.fromisoformat(order.get("checked_at", submission["at"])):
+        if stamp <= last_checked:
             continue
-        updated = True
-        order["checked_at"] = stamp.isoformat()
-        observed.setdefault(sym, {"quote": {**q, "bid": list(q.get("bid") or ()), "ask": list(q.get("ask") or ())}, "received_at": current_now.isoformat()})
+        _record_checked(ckey, stamp)
+        if sym not in observed:
+            observed[sym] = {"quote": {**q, "bid": list(q.get("bid") or ()), "ask": list(q.get("ask") or ())}, "received_at": current_now.isoformat()}
+            durable_change = True
         level = touch(q, side, current_now)
         key = side + ":" + sym
         if not level:
-            levels.pop(key, None)
-            order["reason"] = "no_fresh_opposite_quote"
+            if levels.pop(key, None) is not None:
+                durable_change = True
+            if order.get("reason") != "no_fresh_opposite_quote":
+                order["reason"] = "no_fresh_opposite_quote"
+                durable_change = True
             continue
         px, size = level
         last = levels.get(key, {})
@@ -528,14 +694,18 @@ def execute_open_quotes(
             available = min(size, last["available"] + max(0, size - last["size"]))
         depth = levels[key] = {"price": px, "size": size, "available": available}
         if (side == "buy" and px > order["limit"]) or (side == "sell" and px < order["limit"]):
-            order["reason"] = "limit_not_marketable"
+            if order.get("reason") != "limit_not_marketable":
+                order["reason"] = "limit_not_marketable"
+                durable_change = True
             continue
         qty = min(order["shares"], available)
         minimum, step = (rules.check_config["params"][k] for k in ("min_qty", "step"))
         if qty != order["shares"] and (side == "buy" or qty != session["positions"].get(sym)):
             qty = minimum + (qty - minimum) // step * step if qty >= minimum else 0
         if not qty:
-            order["reason"] = "insufficient_book_depth"
+            if order.get("reason") != "insufficient_book_depth":
+                order["reason"] = "insufficient_book_depth"
+                durable_change = True
             continue
         closes[sym] = q["previous_close"]
         marks[sym] = Decimal(str(px))
@@ -543,7 +713,7 @@ def execute_open_quotes(
             raise ValueError("missing live reference for held securities")
         live_rules = copy(rules)
         live_rules.price_config = {"model": "tick", "params": {"ticks": 0, "tick": rules.check_config["params"]["tick"]}}
-        prior = [t for t in session["trades"] if t["order_id"] == order["order_id"]]
+        prior = [t for t in session["trades"] if t["order_id"] == oid]
         def incremental_fees(gross, side, day, *, symbol, shares):
             total = rules.fees(gross + sum(Decimal(str(t["gross_amount"])) for t in prior),
                                side, day, symbol=symbol, shares=shares + sum(t["shares"] for t in prior))
@@ -555,8 +725,11 @@ def execute_open_quotes(
             signal_day, trade_day, {sym: bar}, closes, marks, amount20, volume20, document["initial_cash"], liquidity_as_of)
         fill = fills[0]
         if fill.status != "filled":
-            order["reason"] = fill.reason
+            if order.get("reason") != fill.reason:
+                order["reason"] = fill.reason
+                durable_change = True
             continue
+        durable_change = True
         depth["available"] -= fill.shares
         session["cash"] = float(account.cash)
         lots = [lot for lot in account.lots if lot.symbol == sym and lot.shares]
@@ -580,21 +753,34 @@ def execute_open_quotes(
                 order["reserved_cash"] = str(gross + fee.commission + fee.transfer_fee + fee.stamp_duty)
         else:
             session["pending"].remove(order)
+            _VOLATILE_CHECKED.pop(ckey, None)
+    events = plan.setdefault("events", [])
     for order in session["pending"]:
-        if order.get("reason") != previous_reasons[order["order_id"]]:
-            plan.setdefault("events", []).append({"at": current_now.isoformat(), "symbol": order["symbol"],
-                "order_id": order["order_id"], "reason": order["reason"], "shares": order["shares"]})
-    if not updated:
+        oid = order["order_id"]
+        if order.get("reason") != previous_reasons[oid]:
+            durable_change = True
+            if sum(1 for e in events if e.get("order_id") == oid) < _MAX_ORDER_EVENTS:
+                events.append({"at": current_now.isoformat(), "symbol": order["symbol"],
+                               "order_id": oid, "reason": order["reason"], "shares": order["shares"]})
+    new_open_marks = {sym: float(mark) for sym, mark in marks.items() if sym not in session["open_marks"]}
+    if new_open_marks:
+        session["open_marks"].update(new_open_marks)
+        durable_change = True
+    if not durable_change:
         return _summary(document)
-    session["open_marks"].update({sym: float(mark) for sym, mark in marks.items() if sym not in session["open_marks"]})
-    _write(root, document)
+    # Flush latest volatile checked_at stamps only when we are already writing durable state
+    for order in session["pending"]:
+        ckey = (root_key, lid_key, day, order["order_id"])
+        if ckey in _VOLATILE_CHECKED:
+            order["checked_at"] = _VOLATILE_CHECKED[ckey].isoformat()
+    _write(root, document, ledger_id)
     return _summary(document)
 
 
-def compare_close(root, previous, row, rules, limits, daily, previous_closes):
+def compare_close(root, previous, row, rules, limits, daily, previous_closes, *, ledger_id: str | None = None):
     """Replay the same intents with the configured backtest fill and fee models."""
     from decimal import Decimal
-    document = _read(root)
+    document = _read(root, ledger_id)
     plan = row["executed_plan"]
     inputs = plan["submission"]
     day = date.fromisoformat(row["at"])
@@ -619,15 +805,15 @@ def compare_close(root, previous, row, rules, limits, daily, previous_closes):
     if abs(quantity + price + fees - delta) > Decimal("0.01"):
         raise ValueError("execution attribution differs from account reconciliation")
     result.update(quantity=float(quantity), price=float(price), fees=float(fees))
-    document = _read(root)
+    document = _read(root, ledger_id)
     if document["rows"][-1] != row:
         raise ValueError("account changed during reconciliation")
     document["rows"][-1]["backtest"] = result
-    _write(root, document)
+    _write(root, document, ledger_id)
     return result
 
 
-def close_observed(root, book, day, marks, *, allow_hold_only: bool = False):
+def close_observed(root, book, day, marks, *, allow_hold_only: bool = False, ledger_id: str | None = None):
     """Value the recorded account. Missing an execution window expires its orders."""
     session = book.get("session")
     account = session or book["rows"][-1]
@@ -653,7 +839,7 @@ def close_observed(root, book, day, marks, *, allow_hold_only: bool = False):
            "trades": session["trades"] if session else [], "cancelled": cancelled,
            "cost_basis": account.get("cost_basis", {}), "closing_marks": marks,
            "source": "hold_only" if hold_only else (session["source"] if session else "no_execution")}
-    append_close(root, row, plan)
+    append_close(root, row, plan, ledger_id=ledger_id)
 
 
 def mark_live(report: dict, quotes: dict[str, dict], *, now: datetime | None = None) -> dict | None:
@@ -681,7 +867,9 @@ def mark_live(report: dict, quotes: dict[str, dict], *, now: datetime | None = N
             return None
         day = max(quote_dates)
         cash = float(today_row.get("cash") or 0)
-        cost_basis = {}
+        cost_basis = today_row.get("cost_basis") or (
+            (report["rows"][-1].get("cost_basis") or {}) if report.get("rows") else {}
+        )
         open_marks = {}
         prev_equity = float(today_row["equity"])
     else:
@@ -789,14 +977,14 @@ def today() -> date:
     return datetime.now(timezone.utc).date()
 
 
-def accounts(root: Path, days: list[str]) -> dict[str, dict]:
+def accounts(root: Path, days: list[str], *, ledger_id: str | None = None) -> dict[str, dict]:
     """账本在每一个指定日期收盘时的账户状态。
 
     ``predict`` 要求决策日之前每一天都有一份真实账户，而账本是从开户那天开始
     记的：更早的日子账户还不存在，它当然也没有持仓、没有花掉一分钱。所以早于
     开户日的日期一律返回开户时的状态，这不是填补，是"那时账户确实是空的"。
     """
-    document = _read(root)
+    document = _read(root, ledger_id)
     if document is None:
         raise ValueError("paper ledger has not been opened")
     opening = _day(str(document["paper_start"]))
@@ -1031,22 +1219,23 @@ def selection_state(root: Path) -> dict:
     return {"active": active, "archives": archives, "available_factors": available_factors}
 
 
-def archive_current(root: Path, *, tag: str = "") -> str | None:
-    """Atomically back up the current paper ledger into data/paper/archive/ before replacing it."""
+def archive_current(root: Path, *, tag: str = "", ledger_id: str | None = None) -> str | None:
+    """Atomically back up a paper/live ledger into data/paper/archive/ before replacing it."""
     root = Path(root)
-    current = path(root)
+    current = path(root, ledger_id)
     if not current.is_file():
         return None
-    doc = _read(root)
+    doc = _read(root, ledger_id)
     if not doc or (not doc.get("strategy") and not doc.get("rows")):
         return None
     folder = root / ARCHIVE_DIR
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    short = str(doc.get("strategy") or "empty").rsplit(".", 1)[-1]
+    prefix = "live" if ledger_id == "live" else "ledger"
+    short = str(doc.get("strategy") or ("standby" if ledger_id == "live" else "empty")).rsplit(".", 1)[-1]
     short = re.sub(r"[^A-Za-z0-9_-]", "", short)[:32] or "ledger"
     suffix = f"-{re.sub(r'[^A-Za-z0-9_-]', '', tag)[:20]}" if tag else ""
-    name = f"ledger-{stamp}-{short}{suffix}.json"
+    name = f"{prefix}-{stamp}-{short}{suffix}.json"
     dest = folder / name
     counter = 1
     while dest.exists():
@@ -1183,3 +1372,886 @@ def rollback_selection(root: Path, archive_id: str) -> dict:
     restored["selection_reason"] = f"rollback:{archive_id}"
     _write(root, restored)
     return selection_state(root)
+
+
+# ---------------------------------------------------------------------------
+# Dual-Track Engine: Single Real Live (TWR NAV) + Parallel Paper Arena
+# ---------------------------------------------------------------------------
+_FREQ_NAME_DAYS = {
+    "daily": 1, "day": 1, "1d": 1,
+    "weekly": 5, "week": 5, "1w": 5,
+    "biweekly": 10, "2w": 10,
+    "monthly": 21, "month": 21, "1m": 21,
+    "quarterly": 63, "quarter": 63, "1q": 63,
+}
+
+
+def frequency_label(rebalance_days: int) -> str:
+    h = max(1, int(rebalance_days))
+    if h <= 2:
+        return "日频"
+    if h <= 7:
+        return "周频"
+    if h <= 14:
+        return "双周频"
+    if h <= 35:
+        return "月频"
+    return "季频"
+
+
+def graduation_schedule(rebalance_days: int) -> dict:
+    """Square-root frequency scaling for paper-to-live incubation duration.
+
+    T_min(H) = clip(ceil(28 * sqrt(H)), 30, 189) trading days
+    N_min(H) = max(3, min(20, T_min(H) // H)) independent rebalance cycles
+    """
+    h = max(1, min(63, int(round(rebalance_days))))
+    min_days = max(30, min(189, ceil(28.0 * sqrt(h))))
+    min_rebalances = max(3, min(20, min_days // h))
+    return {
+        "rebalance_days": h,
+        "frequency_label": frequency_label(h),
+        "min_days": min_days,
+        "min_rebalances": min_rebalances,
+    }
+
+
+def _read_config_doc(root: Path | None, config_rel: str | None) -> dict:
+    if not root or not config_rel:
+        return {}
+    cfg = Path(root) / config_rel
+    if not cfg.is_file():
+        return {}
+    try:
+        doc = json.loads(cfg.read_text(encoding="utf-8"))
+        return dict(doc) if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _read_config_params(root: Path | None, config_rel: str | None) -> dict:
+    doc = _read_config_doc(root, config_rel)
+    return dict(doc.get("params") or {}) if isinstance(doc.get("params"), dict) else {}
+
+
+def _canonical_market_contract(market: dict | None) -> dict:
+    m = dict(market or {}) if isinstance(market, dict) else {}
+    raw_filters = m.get("filters") or ()
+    norm_filters = []
+    for item in raw_filters:
+        if isinstance(item, dict) and item.get("field"):
+            norm_filters.append({
+                "field": str(item["field"]),
+                "op": str(item.get("op") or "").lower(),
+                "value": item.get("value"),
+            })
+    norm_filters.sort(key=lambda f: (f["field"], f["op"], json.dumps(f["value"], sort_keys=True, default=str)))
+    out: dict = {}
+    if m.get("scope"):
+        out["scope"] = str(m["scope"])
+    if m.get("index"):
+        out["index"] = str(m["index"])
+    if norm_filters:
+        out["filters"] = norm_filters
+    return out
+
+
+def _effective_cn_a_filters(market_filters: list[dict] | None, *, default_exclude_st: bool = True) -> list[dict]:
+    filters = [dict(f) for f in (market_filters or ()) if isinstance(f, dict) and f.get("field")]
+    if default_exclude_st and not any(f.get("field") == "isST" for f in filters):
+        filters.append({"field": "isST", "op": "eq", "value": 0})
+    return filters
+
+
+def _config_excludes_st(doc: dict | None) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    market = doc.get("market")
+    if not isinstance(market, dict):
+        return False
+    for f in market.get("filters") or ():
+        if not isinstance(f, dict) or str(f.get("field") or "") != "isST":
+            continue
+        op = str(f.get("op") or "").lower()
+        try:
+            num = float(f.get("value"))
+        except (TypeError, ValueError):
+            continue
+        if (op in ("eq", "le") and num == 0.0) or (op in ("lt", "ne") and num == 1.0):
+            return True
+    return False
+
+
+def save_reconcile_state(root: Path, state: dict) -> None:
+    """Persist lightweight last-reconcile status (<2 KB) for UI/Control Room visibility."""
+    target = Path(root) / RECONCILE_STATE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {**dict(state), "updated_at": datetime.now(timezone.utc).isoformat()}
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.flush()
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def read_reconcile_state(root: Path) -> dict | None:
+    target = Path(root) / RECONCILE_STATE
+    if not target.is_file():
+        return None
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_feishu_heartbeat(root: Path, *, pid: int, ws_connected: bool, detail: str = "") -> None:
+    """Atomically record Feishu daemon heartbeat for Control Room meta-monitoring."""
+    import time as _time
+    target = Path(root) / FEISHU_HEARTBEAT
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "at": _time.time(),
+        "iso": datetime.now(timezone.utc).isoformat(),
+        "pid": int(pid),
+        "ws_connected": bool(ws_connected),
+        "detail": str(detail or "")[:200],
+    }
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.flush()
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def read_feishu_heartbeat(root: Path) -> dict | None:
+    target = Path(root) / FEISHU_HEARTBEAT
+    if not target.is_file():
+        return None
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def detect_rebalance_days(document: dict, root: Path | None = None) -> tuple[int, int, int | None]:
+    """Infer effective rebalance cadence H from config params and realized ledger turnover."""
+    params = _read_config_params(root, document.get("config"))
+    cfg_h: int | None = None
+    for key in ("rebalance_period", "rebalance_freq", "frequency", "rebalance_interval", "rebalance_days"):
+        val = params.get(key)
+        if isinstance(val, str) and val.strip().lower() in _FREQ_NAME_DAYS:
+            cfg_h = _FREQ_NAME_DAYS[val.strip().lower()]
+            break
+        if isinstance(val, (int, float)) and isfinite(float(val)) and float(val) >= 1:
+            cfg_h = max(1, min(63, int(round(float(val)))))
+            break
+    if cfg_h is None:
+        for key in ("horizon", "holding_days", "hold_days"):
+            val = params.get(key)
+            if isinstance(val, (int, float)) and isfinite(float(val)) and float(val) >= 1:
+                cfg_h = max(1, min(63, int(round(float(val)))))
+                break
+    if cfg_h is None:
+        cfg_h = 5  # conservative weekly default for A-share cross-sectional strategies
+
+    rows = document.get("rows") or []
+    observed_h: int | None = None
+    if len(rows) >= max(10, 2 * cfg_h):
+        # Measure realized cadence by interval between actual rebalance sessions
+        # (so smart partial-turnover strategies keeping winners are never penalized,
+        # while idle strategies claiming high frequency cannot game the timer).
+        rebal_days = sum(1 for r in rows[1:] if (r.get("trades") or ()))
+        span_days = max(1, len(rows) - 1)
+        if rebal_days > 0:
+            observed_h = max(1, min(63, int(round(span_days / rebal_days))))
+        else:
+            observed_h = min(63, span_days)
+    eff_h = max(cfg_h, observed_h) if observed_h is not None else cfg_h
+    return eff_h, cfg_h, observed_h
+
+
+def evaluate_graduation(document: dict, root: Path | None = None) -> dict:
+    """Evaluate an arena ledger against frequency-calibrated paper-to-live graduation gates."""
+    rows = document.get("rows") or []
+    eff_h, cfg_h, obs_h = detect_rebalance_days(document, root)
+    sched = graduation_schedule(eff_h)
+    min_days = sched["min_days"]
+    min_rebalances = sched["min_rebalances"]
+
+    days = len(rows)
+    rebalances = sum(1 for r in rows if (r.get("trades") or ()))
+    baseline = float(rows[0]["equity"]) if rows and rows[0].get("equity") else None
+    units = document.get("units")
+    series = [
+        v for r in rows
+        if (v := _row_nav(r, baseline, units)) is not None and isfinite(v) and v > 0
+    ]
+    total_return: float | None = None
+    max_drawdown: float | None = None
+    sharpe: float | None = None
+    if len(series) >= 2:
+        total_return = series[-1] / series[0] - 1.0
+        peak = series[0]
+        mdd = 0.0
+        daily_rets: list[float] = []
+        for idx, val in enumerate(series):
+            if val > peak:
+                peak = val
+            dd = val / peak - 1.0
+            if dd < mdd:
+                mdd = dd
+            if idx > 0 and series[idx - 1] > 0:
+                daily_rets.append(val / series[idx - 1] - 1.0)
+        max_drawdown = mdd
+        if len(daily_rets) >= 5:
+            mean_r = sum(daily_rets) / len(daily_rets)
+            var_r = sum((x - mean_r) ** 2 for x in daily_rets) / (len(daily_rets) - 1)
+            std_r = sqrt(var_r) if var_r > 0 else 0.0
+            if std_r > 1e-12:
+                sharpe = mean_r / std_r * sqrt(252.0)
+    elif len(series) == 1:
+        total_return = 0.0
+        max_drawdown = 0.0
+
+    drifts = [
+        abs(float(r["backtest"]["delta_bps"]))
+        for r in rows
+        if isinstance(r.get("backtest"), dict)
+        and isinstance(r["backtest"].get("delta_bps"), (int, float))
+        and isfinite(float(r["backtest"]["delta_bps"]))
+    ]
+    avg_drift_bps = (sum(drifts) / len(drifts)) if drifts else None
+
+    bt_meta = document.get("backtest_meta") if isinstance(document.get("backtest_meta"), dict) else {}
+    bt_mdd = bt_meta.get("oos_max_drawdown")
+    if isinstance(bt_mdd, (int, float)) and isfinite(float(bt_mdd)):
+        mdd_limit = min(0.25, max(0.15, abs(float(bt_mdd)) * 1.25))
+    else:
+        mdd_limit = 0.25
+
+    duration_ok = days >= min_days and rebalances >= min_rebalances
+    fidelity_ok = avg_drift_bps is None or avg_drift_bps <= 50.0
+    risk_ok = max_drawdown is None or max_drawdown >= -mdd_limit
+    performance_ok = (
+        total_return is not None
+        and total_return > 0.0
+        and (sharpe is None or sharpe >= 0.50)
+    )
+    disqualified = bool(
+        (max_drawdown is not None and max_drawdown < -0.25)
+        or (len(drifts) >= 3 and avg_drift_bps is not None and avg_drift_bps > 150.0)
+    )
+
+    arena_status = str(document.get("arena_status") or document.get("status") or "active")
+    if arena_status == "paused":
+        stage = "paused"
+    elif disqualified or arena_status == "disqualified":
+        stage = "disqualified"
+    elif duration_ok and fidelity_ok and risk_ok and performance_ok:
+        stage = "graduated"
+    else:
+        stage = "incubating"
+
+    day_ratio = min(1.0, days / min_days) if min_days > 0 else 1.0
+    reb_ratio = min(1.0, rebalances / min_rebalances) if min_rebalances > 0 else 1.0
+    progress = round(0.5 * day_ratio + 0.5 * reb_ratio, 4)
+
+    blockers: list[str] = []
+    if days < min_days:
+        blockers.append(f"还需观察 {min_days - days} 个交易日（{days}/{min_days}）")
+    if rebalances < min_rebalances:
+        blockers.append(f"还需完成 {min_rebalances - rebalances} 次调仓（{rebalances}/{min_rebalances}）")
+    if not fidelity_ok and avg_drift_bps is not None:
+        blockers.append(f"盘口滑点偏差偏高（{avg_drift_bps:.1f} bps > 50 bps）")
+    if not risk_ok and max_drawdown is not None:
+        blockers.append(f"模拟回撤超限（{max_drawdown * 100:.1f}% < -{mdd_limit * 100:.1f}%）")
+    if duration_ok and not performance_ok:
+        blockers.append("模拟收益或夏普未达毕业门槛（需正收益且夏普 ≥ 0.50）")
+
+    return {
+        "stage": stage,
+        "ready": stage == "graduated",
+        "disqualified": disqualified,
+        "progress": progress,
+        "rebalance_days": eff_h,
+        "configured_rebalance_days": cfg_h,
+        "observed_rebalance_days": obs_h,
+        "frequency_label": sched["frequency_label"],
+        "days": days,
+        "min_days": min_days,
+        "rebalances": rebalances,
+        "min_rebalances": min_rebalances,
+        "total_return": total_return,
+        "max_drawdown": max_drawdown,
+        "mdd_limit": mdd_limit,
+        "sharpe": None if sharpe is None else round(sharpe, 3),
+        "avg_drift_bps": None if avg_drift_bps is None else round(avg_drift_bps, 2),
+        "drift_samples": len(drifts),
+        "gates": {
+            "duration": duration_ok,
+            "fidelity": fidelity_ok,
+            "risk": risk_ok,
+            "performance": performance_ok,
+        },
+        "blockers": blockers,
+    }
+
+
+def freeze_strategy_config(
+    root: Path,
+    *,
+    arena_id: str,
+    module: str,
+    params: dict | None = None,
+    market_filters: list[dict] | None = None,
+    market_index: str | None = None,
+    template_config: str | None = None,
+    initial_cash: float = 1_000_000.0,
+) -> str:
+    """Write an immutable strategy config JSON under data/paper/configs/ so params never drift."""
+    root = Path(root)
+    slug = normalize_arena_id(arena_id)
+    doc: dict | None = None
+    candidates = [
+        root / template_config if template_config else None,
+        root / "configs" / f"{module.rsplit('.', 1)[-1]}.json",
+        root / "configs" / "alpha158_dynamic_ridge.json",
+    ]
+    for cand in candidates:
+        if cand is not None and cand.is_file():
+            try:
+                loaded = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    doc = dict(loaded)
+                    break
+            except (OSError, ValueError):
+                continue
+    if doc is None:
+        doc = {
+            "dataset_id": "cn_a",
+            "market": {"scope": "CN_A_SH_SZ"},
+            "accounting": "account",
+            "benchmark_id": "nasdaq_composite",
+        }
+    doc.pop("intervals", None)
+    doc["module"] = module
+    doc["accounting"] = "account"
+    doc["initial_cash"] = str(int(initial_cash)) if float(initial_cash).is_integer() else str(initial_cash)
+    # Preserve explicit market contract & apply default compliance gate for CN A-share arenas.
+    market = dict(doc.get("market") or {})
+    if market_index:
+        market["index"] = str(market_index)
+    is_cn_a = str(doc.get("dataset_id") or "") == "cn_a" or str(market.get("scope") or "").startswith("CN_A")
+    if market_filters is not None:
+        market["filters"] = _effective_cn_a_filters(market_filters, default_exclude_st=is_cn_a)
+        doc["market"] = market
+    elif is_cn_a:
+        market["filters"] = _effective_cn_a_filters(list(market.get("filters") or ()), default_exclude_st=True)
+        doc["market"] = market
+    if params is not None:
+        doc["params"] = dict(params)
+    rel = FROZEN_CONFIG_DIR / f"{slug}.json"
+    dest = root / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(doc, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            temp.replace(dest)
+        finally:
+            temp.unlink(missing_ok=True)
+    return rel.as_posix()
+
+
+def ensure_dual_track(
+    root: Path,
+    *,
+    opening_day: str | None = None,
+    initial_cash: float = 1_000_000.0,
+) -> dict:
+    """Idempotently initialize the Single Real Live ledger + migrate legacy ledger into Paper Arena."""
+    root = Path(root)
+    cash = float(initial_cash)
+    live_doc = _read(root, "live")
+    if live_doc is None:
+        now = datetime.now(timezone.utc).isoformat()
+        rows = []
+        if opening_day:
+            day_str = _day(opening_day)
+            rows.append({
+                "at": day_str,
+                "equity": cash,
+                "cash": cash,
+                "positions": {},
+                "units": cash,
+                "nav": 1.0,
+                "trades": [],
+                "source": "standby_cash",
+            })
+        live_doc = {
+            "version": 3,
+            "mode": "live",
+            "ledger_id": "live",
+            "status": "standby",
+            "idle_policy": "cash",
+            "initial_cash": cash,
+            "units": cash,
+            "cashflows": [],
+            "config": None,
+            "strategy": None,
+            "strategies": [],
+            "strategy_started_at": None,
+            "promoted_from": None,
+            "pending_promotion": None,
+            "created_at": now,
+            "paper_start": _day(opening_day) if opening_day else None,
+            "rows": rows,
+            "plan": None,
+            "selection_reason": "live_standby_init",
+        }
+        _write(root, live_doc, "live")
+
+    migrated_arena: str | None = None
+    legacy = _read(root, None)
+    arena_folder = root / ARENA_DIR
+    already_migrated = False
+    if arena_folder.is_dir():
+        for file in arena_folder.glob("*.json"):
+            try:
+                existing = json.loads(file.read_text(encoding="utf-8"))
+                if isinstance(existing, dict) and existing.get("migrated_from_legacy"):
+                    already_migrated = True
+                    break
+            except (OSError, ValueError):
+                continue
+    if legacy and legacy.get("strategy") and not already_migrated:
+        short = str(legacy["strategy"]).rsplit(".", 1)[-1]
+        slug = normalize_arena_id(short)
+        lid = arena_ledger_id(slug)
+        if _read(root, lid) is None:
+            arena_doc = dict(legacy)
+            arena_doc.update({
+                "version": 3,
+                "mode": "arena",
+                "ledger_id": lid,
+                "arena_id": slug,
+                "label": slug,
+                "arena_status": "active",
+                "status": "active",
+                "migrated_from_legacy": True,
+            })
+            _write(root, arena_doc, lid)
+            migrated_arena = slug
+    return {"live": _summary(live_doc), "migrated_arena": migrated_arena}
+
+
+def record_standby_day(root: Path, day: str, *, ledger_id: str = "live") -> dict:
+    """Record a flat pure-cash standby day on an uninvested live account (honest opportunity cost)."""
+    root = Path(root)
+    day_str = _day(day)
+    document = _read(root, ledger_id)
+    if document is None:
+        ensure_dual_track(root, opening_day=day_str)
+        document = _read(root, ledger_id)
+    assert document is not None
+    if document.get("config"):
+        return _summary(document)
+    rows = document["rows"]
+    if rows and day_str <= rows[-1]["at"]:
+        return _summary(document)
+    last_cash = float(rows[-1]["cash"]) if rows else float(document.get("initial_cash") or 1_000_000.0)
+    units = float(document.get("units") or last_cash)
+    if not document.get("units"):
+        document["units"] = units
+    if not document.get("paper_start"):
+        document["paper_start"] = day_str
+    rows.append({
+        "at": day_str,
+        "equity": last_cash,
+        "cash": last_cash,
+        "positions": {},
+        "units": units,
+        "nav": last_cash / units if units > 0 else 1.0,
+        "trades": [],
+        "source": "standby_cash",
+    })
+    document["status"] = "standby"
+    _write(root, document, ledger_id)
+    return _summary(document)
+
+
+def record_cashflow(
+    root: Path,
+    amount: float,
+    *,
+    at: str | None = None,
+    note: str = "",
+    ledger_id: str = "live",
+) -> dict:
+    """Record a real deposit (+) or withdrawal (-) using Unitized TWR NAV so NAV never jumps."""
+    val = float(amount)
+    if not isfinite(val) or abs(val) < 0.01:
+        raise ValueError("cashflow amount must be a non-zero finite number")
+    root = Path(root)
+    document = _read(root, ledger_id)
+    if document is None:
+        ensure_dual_track(root, opening_day=at or today().isoformat())
+        document = _read(root, ledger_id)
+    assert document is not None
+    rows = document["rows"]
+    day_str = _day(at) if at else (rows[-1]["at"] if rows else today().isoformat())
+    if rows:
+        last = rows[-1]
+        cur_cash = float(last.get("cash") if last.get("cash") is not None else last["equity"])
+        cur_eq = float(last["equity"])
+        cur_units = float(document.get("units") or document.get("initial_cash") or cur_eq)
+        nav_before = (cur_eq / cur_units) if cur_units > 0 else 1.0
+    else:
+        cur_cash = float(document.get("initial_cash") or 1_000_000.0)
+        cur_eq = cur_cash
+        cur_units = float(document.get("units") or cur_cash)
+        nav_before = 1.0
+    if cur_cash + val < -1e-6:
+        raise ValueError(f"可用现金 ¥{cur_cash:,.2f} 不足以取出 ¥{abs(val):,.2f}")
+    units_delta = val / nav_before if nav_before > 0 else val
+    new_units = cur_units + units_delta
+    if new_units <= 0:
+        raise ValueError("出金后账户份额必须大于 0")
+    new_cash = max(0.0, cur_cash + val)
+    new_eq = cur_eq + val
+    new_nav = new_eq / new_units
+
+    entry = {
+        "at": day_str,
+        "amount": round(val, 2),
+        "nav_before": round(nav_before, 6),
+        "units_delta": round(units_delta, 6),
+        "note": str(note or "").strip()[:120],
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+    }
+    document.setdefault("cashflows", []).append(entry)
+    document["units"] = new_units
+    if rows:
+        rows[-1]["cash"] = new_cash
+        rows[-1]["equity"] = new_eq
+        rows[-1]["units"] = new_units
+        rows[-1]["nav"] = new_nav
+    else:
+        document["paper_start"] = day_str
+        rows.append({
+            "at": day_str,
+            "equity": new_eq,
+            "cash": new_cash,
+            "positions": {},
+            "units": new_units,
+            "nav": new_nav,
+            "trades": [],
+            "source": "standby_cash",
+        })
+    session = document.get("session")
+    if isinstance(session, dict) and isinstance(session.get("cash"), (int, float)):
+        session["cash"] = max(0.0, float(session["cash"]) + val)
+    _write(root, document, ledger_id)
+    return _summary(document)
+
+
+def _canonical_strategy_key_from_parts(
+    module: str | None,
+    params: dict | None,
+    market: dict | None = None,
+) -> str:
+    payload = {
+        "module": str(module or ""),
+        "params": dict(params or {}),
+        "market": _canonical_market_contract(market),
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _canonical_strategy_key(root: Path, module: str | None, config_rel: str | None) -> str:
+    doc = _read_config_doc(root, config_rel)
+    params = dict(doc.get("params") or {}) if isinstance(doc.get("params"), dict) else {}
+    market = dict(doc.get("market") or {}) if isinstance(doc.get("market"), dict) else {}
+    return _canonical_strategy_key_from_parts(module, params, market)
+
+
+def resolve_arena_slot(
+    root: Path,
+    *,
+    arena_id: str,
+    module: str,
+    params: dict | None = None,
+    market_filters: list[dict] | None = None,
+    market_index: str | None = None,
+) -> tuple[str, bool, str | None]:
+    """Resolve an immutable arena slot before freezing a config.
+
+    Returns ``(resolved_arena_id, already_enrolled, challenger_tag)``.
+    - If an existing arena already runs the exact same ``(module, params, market)``,
+      returns its ``arena_id`` with ``already_enrolled=True`` so frozen configs are never overwritten.
+    - If ``arena_id`` is free, returns ``(arena_id, False, None)``.
+    - If ``arena_id`` is occupied by a *different* config (e.g. a legacy arena without ST filter
+      or an older parameter set), mints a non-colliding Challenger slug so both run in parallel.
+    """
+    import hashlib
+
+    root = Path(root)
+    slug = normalize_arena_id(arena_id)
+    eff_market: dict = {
+        "scope": "CN_A_SH_SZ",
+        "filters": _effective_cn_a_filters(market_filters, default_exclude_st=True),
+    }
+    if market_index:
+        eff_market["index"] = str(market_index)
+    target_key = _canonical_strategy_key_from_parts(module, params or {}, eff_market)
+
+    folder = root / ARENA_DIR
+    existing_by_slug: dict[str, dict] = {}
+    if folder.is_dir():
+        for file in sorted(folder.glob("*.json")):
+            try:
+                doc = json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            cur_slug = str(doc.get("arena_id") or file.stem)
+            existing_by_slug[cur_slug] = doc
+            if _canonical_strategy_key(root, doc.get("strategy"), doc.get("config")) == target_key:
+                return cur_slug, True, None
+
+    if slug not in existing_by_slug:
+        return slug, False, None
+
+    # Occupied by a different config -> mint a clean Challenger slot without mutating the existing arena!
+    old_doc = existing_by_slug[slug]
+    old_cfg = _read_config_doc(root, old_doc.get("config"))
+    old_excl_st = _config_excludes_st(old_cfg)
+    new_excl_st = _config_excludes_st({"market": eff_market})
+    if new_excl_st and not old_excl_st:
+        cand = normalize_arena_id(f"{slug}_nost")
+        if cand not in existing_by_slug:
+            return cand, False, "去ST"
+    digest = hashlib.sha1(target_key.encode("utf-8")).hexdigest()[:6]
+    cand = normalize_arena_id(f"{slug[:72]}_{digest}")
+    return cand, cand in existing_by_slug, f"v-{digest[:4]}"
+
+
+def register_arena(
+    root: Path,
+    *,
+    arena_id: str,
+    module: str,
+    config_rel: str,
+    label: str | None = None,
+    initial_cash: float = 1_000_000.0,
+    backtest_meta: dict | None = None,
+    reason: str = "auto_enroll",
+) -> dict:
+    """Idempotently enroll a healthy strategy config into the parallel Paper Arena."""
+    root = Path(root)
+    slug = normalize_arena_id(arena_id)
+    lid = arena_ledger_id(slug)
+    existing = _read(root, lid)
+    if existing is not None:
+        if backtest_meta:
+            existing["backtest_meta"] = dict(backtest_meta)
+            _write(root, existing, lid)
+        summary = _summary(existing)
+        summary["graduation"] = evaluate_graduation(existing, root)
+        summary["created"] = False
+        return summary
+
+    # Deduplicate by canonical (module, params) across existing arenas so the same config never doubles.
+    target_key = _canonical_strategy_key(root, module, config_rel)
+    folder = root / ARENA_DIR
+    if folder.is_dir():
+        for file in sorted(folder.glob("*.json")):
+            try:
+                doc = json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            if _canonical_strategy_key(root, doc.get("strategy"), doc.get("config")) == target_key:
+                if backtest_meta:
+                    doc["backtest_meta"] = dict(backtest_meta)
+                    _write(root, doc, doc.get("ledger_id") or arena_ledger_id(file.stem))
+                summary = _summary(doc)
+                summary["graduation"] = evaluate_graduation(doc, root)
+                summary["created"] = False
+                return summary
+
+    now = datetime.now(timezone.utc).isoformat()
+    cash = float(initial_cash)
+    doc = {
+        "version": 3,
+        "mode": "arena",
+        "ledger_id": lid,
+        "arena_id": slug,
+        "label": str(label or slug),
+        "arena_status": "active",
+        "status": "active",
+        "config": config_rel,
+        "strategy": module,
+        "strategies": [{"module": module, "config": config_rel, "weight": 1.0, "weight_source": "single"}],
+        "initial_cash": cash,
+        "units": cash,
+        "created_at": now,
+        "paper_start": None,
+        "rows": [],
+        "plan": None,
+        "backtest_meta": dict(backtest_meta) if backtest_meta else None,
+        "selection_reason": reason,
+    }
+    _write(root, doc, lid)
+    summary = _summary(doc)
+    summary["graduation"] = evaluate_graduation(doc, root)
+    summary["created"] = True
+    return summary
+
+
+def list_arenas(root: Path, *, include_rows: bool = False) -> list[dict]:
+    """List all parallel Paper Arena ledgers with frequency-calibrated graduation metrics."""
+    root = Path(root)
+    folder = root / ARENA_DIR
+    if not folder.is_dir():
+        return []
+    items: list[dict] = []
+    for file in sorted(folder.glob("*.json")):
+        slug = file.stem
+        if not _ARENA_SLUG_RE.match(slug):
+            continue
+        lid = arena_ledger_id(slug)
+        try:
+            doc = _read(root, lid)
+        except (OSError, ValueError):
+            continue
+        if not doc:
+            continue
+        summary = _summary(doc)
+        grad = evaluate_graduation(doc, root)
+        rows = doc.get("rows") or []
+        baseline = float(rows[0]["equity"]) if rows and rows[0].get("equity") else None
+        units = doc.get("units")
+        curve = [
+            {"at": r["at"], "equity": r["equity"], "nav": _row_nav(r, baseline, units) or 1.0}
+            for r in rows
+        ]
+        comp = _describe_composition(root, doc.get("strategy") or "", doc.get("config"))
+        entry = {
+            **summary,
+            "arena_id": doc.get("arena_id") or slug,
+            "ledger_id": lid,
+            "label": doc.get("label") or slug,
+            "arena_status": doc.get("arena_status") or doc.get("status") or "active",
+            "graduation": grad,
+            "composition": comp,
+            "curve": curve,
+        }
+        if not include_rows:
+            entry["rows"] = []
+        items.append(entry)
+    # Sort: graduated first, then active incubating by progress/return, paused/disqualified last
+    order = {"graduated": 0, "incubating": 1, "paused": 2, "disqualified": 3}
+    items.sort(key=lambda x: (
+        order.get(x["graduation"]["stage"], 9),
+        -(x["graduation"]["progress"] or 0.0),
+        -(x["graduation"]["total_return"] or -999.0),
+        x["arena_id"],
+    ))
+    return items
+
+
+def set_arena_status(root: Path, arena_id: str, status: str, *, reason: str = "") -> dict:
+    if status not in ("active", "paused", "disqualified"):
+        raise ValueError(f"unsupported arena status: {status}")
+    lid = arena_ledger_id(arena_id)
+    doc = _read(root, lid)
+    if doc is None:
+        raise FileNotFoundError(f"arena not found: {arena_id}")
+    doc["arena_status"] = status
+    doc["status"] = status
+    if reason:
+        doc["status_reason"] = reason
+    _write(root, doc, lid)
+    out = _summary(doc)
+    out["graduation"] = evaluate_graduation(doc, root)
+    return out
+
+
+def propose_promotion(root: Path, arena_id: str, *, reason: str = "") -> dict:
+    """Attach a pending graduation promotion proposal onto Real Live (awaits user approval)."""
+    root = Path(root)
+    lid = arena_ledger_id(arena_id)
+    arena_doc = _read(root, lid)
+    if arena_doc is None:
+        raise FileNotFoundError(f"arena not found: {arena_id}")
+    ensure_dual_track(root)
+    live_doc = _read(root, "live")
+    assert live_doc is not None
+    grad = evaluate_graduation(arena_doc, root)
+    proposal = {
+        "arena_id": normalize_arena_id(arena_id),
+        "label": arena_doc.get("label") or arena_id,
+        "strategy": arena_doc.get("strategy"),
+        "config": arena_doc.get("config"),
+        "proposed_at": datetime.now(timezone.utc).isoformat(),
+        "reason": reason or f"{arena_doc.get('label') or arena_id} 已完成 {grad['days']} 交易日 / {grad['rebalances']} 次调仓并全部达标",
+        "graduation": grad,
+    }
+    live_doc["pending_promotion"] = proposal
+    _write(root, live_doc, "live")
+    return proposal
+
+
+def confirm_promotion(root: Path, arena_id: str, *, reason: str = "user_approved_promotion") -> dict:
+    """Promote a graduated Paper Arena strategy into the Single Real Live account after user confirmation."""
+    root = Path(root)
+    slug = normalize_arena_id(arena_id)
+    arena_doc = _read(root, arena_ledger_id(slug))
+    if arena_doc is None:
+        raise FileNotFoundError(f"arena not found: {slug}")
+    if not arena_doc.get("strategy") or not arena_doc.get("config"):
+        raise ValueError(f"arena {slug} has no valid frozen strategy config")
+    ensure_dual_track(root)
+    archive_current(root, tag="before-promote", ledger_id="live")
+    live_doc = _read(root, "live")
+    assert live_doc is not None
+    rows = live_doc.get("rows") or []
+    started_at = rows[-1]["at"] if rows else today().isoformat()
+    live_doc.update({
+        "status": "active",
+        "strategy": arena_doc["strategy"],
+        "config": arena_doc["config"],
+        "strategies": _doc_strategies(arena_doc),
+        "backtest_meta": arena_doc.get("backtest_meta"),
+        "promoted_from": slug,
+        "strategy_started_at": started_at,
+        "pending_promotion": None,
+        "plan": None,
+        "selection_reason": f"{reason}:{slug}",
+    })
+    _write(root, live_doc, "live")
+    return _summary(live_doc)
+
+
+def dismiss_promotion(root: Path, *, reason: str = "user_dismissed") -> dict:
+    root = Path(root)
+    live_doc = _read(root, "live")
+    if live_doc is None:
+        return report(root, ledger_id="live")
+    live_doc["pending_promotion"] = None
+    live_doc["selection_reason"] = reason
+    _write(root, live_doc, "live")
+    return _summary(live_doc)

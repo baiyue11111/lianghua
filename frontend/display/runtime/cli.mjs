@@ -9092,7 +9092,7 @@ var defs = {
   // start/end are optional: omitted means the benchmark's own stored span, so a
   // chart never has to guess a window. Existing callers may still pass a range.
   "research.benchmark": { input: object2({ id: text, start: text, end: text }, ["id"]) },
-  "radar.scan": { input: object2({ q: text }, []) },
+  "radar.scan": { input: object2({ q: text, summary_only: boolean }, []) },
   "radar.flow": { input: object2({ day: text, q: text, limit: { type: "integer", minimum: 1, maximum: 500 }, min_ratio: { type: "number", exclusiveMinimum: 1 }, min_amount: { type: "number", minimum: 0 }, min_breadth: { type: "integer", minimum: 1 } }, []) },
   "radar.intraday": { input: object2({ day: text, codes: { type: "array", items: text } }, []) },
   "radar.daily": { input: object2({ days: { type: "integer", minimum: 1, maximum: 120 }, min_ratio: { type: "number", exclusiveMinimum: 1 }, min_amount: { type: "number", minimum: 0 }, min_breadth: { type: "integer", minimum: 1 } }, []) },
@@ -9138,10 +9138,10 @@ var defs = {
   "collection.repair_job": { input: object2() },
   "cli.backtest": { input: object2({ config: text }), mode: "write" },
   "cli.predict": { input: object2({ config: text, account: text }) },
-  "paper.report": { input: object2() },
+  "paper.report": { input: object2({ ledger_id: text }, []) },
   // One replay exceeds the transport budget, so the day is advanced as a job
   // and the page polls paper.report: a slow replay never decides a day.
-  "paper.advance": { input: object2({ config: text, end: text }, ["config"]), mode: "write" },
+  "paper.advance": { input: object2({ config: text, end: text, ledger_id: text }, ["config"]), mode: "write" },
   "paper.selection": { input: object2() },
   "paper.select": { mode: "write", input: { oneOf: [
     object2({
@@ -9160,9 +9160,16 @@ var defs = {
         positions: { type: "integer", minimum: 5, maximum: 200 }
       },
       ["action", "factors", "weight_method", "ridge_halflife", "positions"]
-    )
+    ),
+    object2({ action: { const: "promote_confirm" }, arena_id: text, reason: text }, ["action"]),
+    object2({ action: { const: "promote_dismiss" }, reason: text }, ["action"]),
+    object2({ action: { const: "cashflow" }, amount: { type: "number" }, at: text, note: text }, ["action", "amount"]),
+    object2({ action: { const: "arena_toggle" }, arena_id: text, status: { enum: ["active", "paused"] }, reason: text }, ["action", "arena_id", "status"]),
+    object2({ action: { const: "arena_enroll" }, config: text, arena_id: text, label: text, reason: text }, ["action", "config"])
   ] } },
   "paper.reconcile": { input: object2({ dry_run: boolean, allocator: text, max_pillars: { type: "integer", minimum: 1, maximum: 10 } }, []), mode: "write" },
+  "settings.credentials": { input: object2() },
+  "settings.credentials.save": { input: object2({ id: text, value: { type: ["string", "null"] } }, ["id"]), mode: "write" },
   "collection.describe": { input: object2() },
   "collection.inspect": { input: object2({ source_id: text, codes: { type: "array", items: text }, start: text, end: text, fields: { type: "array", items: text } }, ["source_id"]) },
   "collection.run": { input: { oneOf: [object2({ market: text, command: { enum: ["range", "latest", "check", "status"] }, data: { type: "array", items: text }, codes: { type: "array", items: text }, fields: { type: "array", items: text }, start: text, end: text, refresh: boolean }, ["market", "command"]), { type: "object", required: ["source_id"], properties: { source_id: text }, not: { required: ["market"] }, additionalProperties: true }] }, mode: "write" },

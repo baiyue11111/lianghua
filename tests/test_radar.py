@@ -698,7 +698,8 @@ class FedRadarTests(unittest.TestCase):
 
         radar = MacroRadar(None)
         def fetch(url, *, parser, **options):
-            series = parse_qs(urlsplit(url).query)['id'][0]
+            qs = parse_qs(urlsplit(url).query)
+            series = (qs.get('id') or qs.get('series_id'))[0]
             if series == 'WALCL':
                 raise TimeoutError('offline')
             return parser(f'observation_date,{series}\n2026-12-11,1\n')
@@ -730,3 +731,142 @@ class FedRadarTests(unittest.TestCase):
             results = list(pool.map(lambda _: radar.card('fed_liquidity', force=True), range(4)))
         build.assert_called_once()
         self.assertTrue(all(result is results[0] for result in results))
+
+
+class NationalTeamDirectionAndBarTests(unittest.TestCase):
+    """Waveform (impulse rescue vs rectangular TWAP exit), SSE shares, and turnover bar metadata."""
+
+    def test_waveform_and_fusion_separate_down_day_rescue_entry_from_rectangular_exit(self):
+        from collect.intraday import analyse, compute_waveform_regimes, score_national_team
+
+        # 1. Down-day panic rescue spike: market falls -2.3%, sharp volume impulse + afternoon burst + SSE creation.
+        #    MUST be classified as ENTRY (buying support), NEVER exit!
+        spike_series = [100e8] * 55 + [105e8, 95e8, 110e8, 90e8, 360e8]
+        wf_spike = compute_waveform_regimes(spike_series)
+        self.assertEqual(wf_spike[-1]['waveform'], 'impulse')
+        self.assertGreater(wf_spike[-1]['impulse_score'], 0.6)
+
+        amounts = [1e8] * 48
+        opens, closes, vols = [], [], []
+        p = 4.00
+        for i in range(48):
+            if 38 <= i < 42:
+                amounts[i] = 15e8
+                o, c = p, p * 0.999  # even slightly down during panic absorption
+            else:
+                o, c = p, p * 0.9994
+            opens.append(o); closes.append(c); vols.append(amounts[i] / c)
+            p = c
+        intra_r = analyse(amounts, opens=opens, closes=closes, volumes=vols)
+        self.assertTrue(intra_r['burst'])
+        self.assertTrue(intra_r['afternoon_burst'])
+        self.assertIsNotNone(intra_r['vwap'][-1])
+
+        rescue_daily = {
+            'active_count': 6, 'scored': 12, 'total_all_amount': 890e8, 'baseline_all_amount': 500e8,
+            'basket_return': -0.0228, 'waveform_info': wf_spike[-1],
+            'funds': [{'amount': 150e8, 'baseline': 60e8, 'ratio': 2.5, 'year_pct': 0.96,
+                       'active': True, 'ret_20d': -0.05}] * 6,
+        }
+        rescue_intra = {
+            'burst_count': 6, 'scored_count': 12, 'min_breadth': 5, 'signal': True,
+            'items': [{'amount': 100e8, 'residual_share': 0.26, 'afternoon_burst': True, 'window': [38, 41]}] * 6,
+        }
+        rescue_shares = {'delta_1d_yi': 72.2, 'delta_5d_yi': 95.0, 'est_rmb_1d_yi': 260.0}
+        # Even WITHOUT SSE shares (down-day spike + afternoon burst alone) -> ENTRY, not exit!
+        j_rescue_no_share = score_national_team(rescue_daily, rescue_intra, min_breadth=5)
+        self.assertEqual(j_rescue_no_share['direction'], 'entry')
+        self.assertGreaterEqual(j_rescue_no_share['entry_confidence'], 70)
+        self.assertLessEqual(j_rescue_no_share['exit_confidence'], 15)
+        # WITH official SSE share creation (+72.2 亿份) -> very high confidence ENTRY!
+        j_rescue = score_national_team(rescue_daily, rescue_intra, rescue_shares, min_breadth=5)
+        self.assertEqual(j_rescue['direction'], 'entry')
+        self.assertEqual(j_rescue['entry_confidence'] + j_rescue['exit_confidence'] + j_rescue['neutral_confidence'], 100)
+        self.assertGreaterEqual(j_rescue['entry_confidence'], 85)
+        self.assertIn('进场', j_rescue['verdict_label'])
+
+        # 2. Multi-week rectangular TWAP exit plateau: 12 consecutive flat elevated days (1.9x-2.3x, CV < 0.15)
+        #    on an elevated market, uniform intraday (no panic spike) + steady SSE share shrinkage.
+        plateau_series = [100e8] * 55 + [210e8, 225e8, 195e8, 205e8, 215e8, 200e8, 220e8, 210e8, 205e8, 218e8, 208e8, 212e8]
+        wf_plat = compute_waveform_regimes(plateau_series)
+        self.assertEqual(wf_plat[-1]['waveform'], 'plateau')
+        self.assertLess(wf_plat[-1]['cv_10d'], 0.15)
+        self.assertGreaterEqual(wf_plat[-1]['plateau_days'], 10)
+        self.assertGreater(wf_plat[-1]['plateau_score'], 0.7)
+
+        exit_daily = {
+            'active_count': 2, 'scored': 12, 'total_all_amount': 212e8, 'baseline_all_amount': 205e8,
+            'basket_return': 0.004, 'waveform_info': wf_plat[-1],
+            'funds': [{'amount': 35e8, 'baseline': 33e8, 'ratio': 1.06, 'year_pct': 0.78,
+                       'active': False, 'ret_20d': 0.08}] * 12,
+        }
+        exit_intra = {'burst_count': 1, 'scored_count': 12, 'min_breadth': 5, 'signal': False, 'items': []}
+        # Offline (pure rectangular plateau + uniform intraday, no shares) -> EXIT!
+        j_exit_no_share = score_national_team(exit_daily, exit_intra, min_breadth=5)
+        self.assertEqual(j_exit_no_share['direction'], 'exit')
+        self.assertGreaterEqual(j_exit_no_share['exit_confidence'], 60)
+        self.assertGreater(j_exit_no_share['exit_confidence'], j_exit_no_share['entry_confidence'] + 35)
+        # With SSE share redemption (-65 亿份 over 5d) -> high-confidence EXIT!
+        j_exit = score_national_team(exit_daily, exit_intra, {'delta_1d_yi': -22.0, 'delta_5d_yi': -85.0}, min_breadth=5)
+        self.assertEqual(j_exit['direction'], 'exit')
+        self.assertEqual(j_exit['entry_confidence'] + j_exit['exit_confidence'] + j_exit['neutral_confidence'], 100)
+        self.assertGreaterEqual(j_exit['exit_confidence'], 80)
+        self.assertIn('离场', j_exit['verdict_label'])
+
+        # 3. Quiet day -> neutral / 观望 >= 85%
+        quiet_wf = compute_waveform_regimes([100e8] * 60)[-1]
+        quiet = score_national_team(
+            {'active_count': 0, 'scored': 12, 'total_all_amount': 100e8, 'baseline_all_amount': 100e8,
+             'waveform_info': quiet_wf, 'funds': []},
+            {'burst_count': 0, 'scored_count': 12, 'min_breadth': 5, 'signal': False, 'items': []},
+        )
+        self.assertEqual(quiet['direction'], 'neutral')
+        self.assertGreaterEqual(quiet['neutral_confidence'], 85)
+        self.assertLessEqual(quiet['entry_confidence'], 10)
+        self.assertLessEqual(quiet['exit_confidence'], 10)
+
+    def test_scan_summary_only_and_china_turnover_bar_metadata(self):
+        with TemporaryDirectory() as folder, closing(build_data(Path(folder))) as data:
+            rule = {'id': 'turnover', 'source': 'snapshots', 'catalogue': 'securities',
+                    'name_field': 'name', 'timezone': 'Asia/Shanghai', 'window_days': 20,
+                    'min_samples': 5, 'threshold': 3, 'tolerance_seconds': 300,
+                    'calendar': 'calendar:test'}
+            data.update_registry(lambda _: {'sources': [
+                {'id': 'snapshots'}, {'id': 'securities'},
+                {'id': 'daily', 'storage_id': 'cn_a'},
+            ], 'radars': [rule]})
+            data.save_calendar('test', {'sessions': SESSIONS,
+                'coverage': [{'start': SESSIONS[0], 'end': SESSIONS[-1]}]})
+            data.put_rows('catalogue', [
+                {'code': 'sh.510999', 'name': 'Surge ETF'},
+                {'code': 'sz.159888', 'name': 'Quiet ETF'},
+            ], keys=('code',))
+            data.bind('securities', 'records', 'lake:catalogue')
+            data.put_rows('observations', [
+                *quotes(),
+                {'code': 'sh.510999', 'data_at': NOW.isoformat(), 'price': 2, 'amount': 300, 'volume': 150},
+                {'code': 'sz.159888', 'data_at': NOW.isoformat(), 'price': 2, 'amount': 10, 'volume': 5},
+            ], keys=('code', 'data_at'))
+            data.bind('snapshots', 'records', 'lake:observations')
+            days = [f'2026-11-{d:02d}' for d in range(1, 26)]
+            bars = [{'code': f'sh.60000{i}', 'date': day,
+                     'close': 10.0 + (idx * 0.2 if idx % 2 == 0 else -idx * 0.1), 'amount': 1e8 * (i + 1)}
+                    for i in range(5) for idx, day in enumerate(days)]
+            data.put_rows('cn_a_bars', bars, keys=('code', 'date'))
+            data.bind('cn_a', 'bars', 'lake:cn_a_bars')
+            radar = Radar(data)
+            try:
+                with patch('radar.datetime') as clock:
+                    clock.now.return_value = NOW
+                    clock.fromisoformat.side_effect = datetime.fromisoformat
+                    clock.combine.side_effect = datetime.combine
+                    summary = radar.handle('radar.scan', {'summary_only': True})
+                self.assertEqual(summary['total_count'], 2)
+                self.assertEqual(summary['surge_count'], 1)
+                self.assertEqual([i['code'] for i in summary['items']], ['sh.510999'])
+                metrics, _ = radar.macro._china_breadth_metrics()
+                turnover_m = next(m for m in metrics if m['key'] == 'cn_turnover')
+                self.assertEqual(turnover_m['chart'], 'volume_bar')
+                self.assertTrue(all(pt['sign'] in (1, -1) and 'adv_pct' in pt for pt in turnover_m['days']))
+            finally:
+                radar.close()

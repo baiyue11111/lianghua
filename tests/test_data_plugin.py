@@ -189,6 +189,51 @@ class DuckLakeAdapterTests(unittest.TestCase):
         self.assertEqual(res.records[1].opening_eligible, ('600003',))
         self.assertIn('lake:st_bars', res.provenance['market']['source_hashes'])
 
+    def test_parquet_daily_filter_uses_manifest_digest_instead_of_row_fingerprint(self):
+        self.data.put_rows('st_bars_pq', [
+            {'code': 'sh.600003', 'date': date(2020, 1, 2), 'close': 10.0, 'isST': 0.0},
+            {'code': 'sh.600004', 'date': date(2020, 1, 2), 'close': 10.0, 'isST': 1.0},
+            {'code': 'sh.600003', 'date': date(2020, 1, 3), 'close': 10.0, 'isST': 0.0},
+            {'code': 'sh.600004', 'date': date(2020, 1, 3), 'close': 10.0, 'isST': 0.0},
+        ], keys=('code', 'date'), storage='parquet')
+        manifest = self.data.manifest('fixture')
+        manifest['inputs']['bars'] = 'lake:st_bars_pq'
+        self.data.save_manifest('fixture', manifest)
+        self.entry['fields'] = {'isST': {'source': 'daily', 'column': 'isST', 'type': 'number'}}
+        self.register()
+        req = self.query(filters=[{'field': 'isST', 'op': 'eq', 'value': 0}])
+        with patch.object(self.data._store, 'fingerprint', side_effect=AssertionError('must not scan all rows')):
+            res = Adapter.market(self.data, req, self.dataset())
+        self.assertEqual(res.provenance['market']['source_hashes']['lake:st_bars_pq'],
+                         self.data.manifest_digest('lake:st_bars_pq'))
+
+    def test_daily_filter_overlays_sidecar_factors_onto_primary_bars(self):
+        # Primary bars table has Day 1 isST only (Day 2 is NULL, mimicking daily_sina overwrite gap).
+        self.data.put_rows('st_primary', [
+            {'code': 'sh.600003', 'date': date(2020, 1, 2), 'close': 10.0, 'isST': 0.0},
+            {'code': 'sh.600004', 'date': date(2020, 1, 2), 'close': 10.0, 'isST': 1.0},
+            {'code': 'sh.600003', 'date': date(2020, 1, 3), 'close': 10.0, 'isST': None},
+            {'code': 'sh.600004', 'date': date(2020, 1, 3), 'close': 10.0, 'isST': None},
+        ], keys=('code', 'date'), storage='parquet', types={'isST': 'DOUBLE'})
+        # Vertically partitioned fixture_factors sidecar table supplies Day 2 isST without rewriting primary bars.
+        self.data.put_rows('st_factors', [
+            {'code': 'sh.600003', 'date': date(2020, 1, 3), 'isST': 1.0, 'tradestatus': 1.0},
+            {'code': 'sh.600004', 'date': date(2020, 1, 3), 'isST': 0.0, 'tradestatus': 1.0},
+        ], keys=('code', 'date'), storage='parquet')
+        self.data.bind('fixture_factors', 'bars', 'lake:st_factors')
+        manifest = self.data.manifest('fixture')
+        manifest['inputs']['bars'] = 'lake:st_primary'
+        self.data.save_manifest('fixture', manifest)
+        self.entry['fields'] = {'isST': {'source': 'daily', 'column': 'isST', 'type': 'number'}}
+        self.register()
+        req = self.query(filters=[{'field': 'isST', 'op': 'eq', 'value': 0}])
+        res = Adapter.market(self.data, req, self.dataset())
+        self.assertEqual(tuple(res.records[0].frame.fields), ('600003',))
+        self.assertEqual(tuple(res.records[1].frame.fields), ('600004',))
+        self.assertEqual(res.records[1].opening_eligible, ('600003',))
+        self.assertIn('lake:st_primary', res.provenance['market']['source_hashes'])
+        self.assertIn('lake:st_factors', res.provenance['market']['source_hashes'])
+
 
 class DuckLakeViewsTests(unittest.TestCase):
     def setUp(self):

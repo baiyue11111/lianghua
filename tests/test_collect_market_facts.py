@@ -289,7 +289,7 @@ class MarketFactTests(unittest.TestCase):
                 self.assertEqual(packet['records'][0]['new_code'], '000420')
                 self.assertTrue(packet['records'][0]['evidence_sha256'])
                 self.assertTrue(packet['raw'][1]['pdf'])
-                self.assertEqual(packet['failures'][0]['code'], '000999')
+                self.assertEqual(packet['failures'], [])
                 methods.publish(source, packet)
                 self.assertEqual(methods.records(source)['records'][0]['old_code'], '000111')
             finally:

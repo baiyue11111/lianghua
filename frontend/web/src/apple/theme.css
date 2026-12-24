@@ -352,7 +352,19 @@ html:has(dialog:modal) { overflow: hidden; }
    A viewport-height cap on the card ignored its offset below the header and
    pushed the bottom past the fold. */
 .content.console-page{height:calc(100vh - 56px);height:calc(100dvh - 56px);display:flex;flex-direction:column;padding-bottom:18px}
-.content.console-page>.pagehead{flex:0 0 auto;margin-bottom:16px}
+.content.console-page>.pagehead{flex:0 0 auto;margin-bottom:12px}
+.content.console-page>.console-verdict{flex:0 0 auto;margin-bottom:12px}
+.console-verdict{border-radius:12px;padding:10px 14px;border:1px solid #e5e5ea;background:#fff;display:grid;gap:8px}
+.console-verdict.ok{background:rgba(52,199,89,.06);border-color:rgba(52,199,89,.25)}
+.console-verdict.warn{background:rgba(255,159,10,.08);border-color:rgba(255,159,10,.32)}
+.console-verdict.error{background:rgba(255,59,48,.07);border-color:rgba(255,59,48,.3)}
+.console-verdict-head{display:flex;align-items:center;gap:8px;font-size:13px;color:#1d1d1f}
+.console-verdict-list{display:grid;gap:6px;padding-top:6px;border-top:1px solid rgba(0,0,0,.06)}
+.console-verdict-item{display:flex;align-items:center;gap:10px;font-size:12px;min-inline-size:0}
+.console-verdict-mod{font-weight:600;white-space:nowrap;color:#1d1d1f}
+.console-verdict-item.error .console-verdict-mod{color:#d70015}
+.console-verdict-item.warn .console-verdict-mod{color:#b25000}
+.console-verdict-msg{flex:1 1 auto;min-inline-size:0;color:#3a3a3c;overflow-wrap:anywhere}
 .content.console-page>.console-layout{flex:1 1 auto}
 .content.console-page>.console-adv{flex:0 0 auto;margin-top:12px}
 @media(min-width:1101px){.console-adv .adv-body{max-height:50dvh;overflow:auto}}
@@ -456,6 +468,123 @@ html:has(dialog:modal) { overflow: hidden; }
   flex: 1 1 auto;
   min-height: 0;
   gap: 12px;
+}
+.paper-shell.is-arena {
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.paper-shell.is-arena .paper-grid {
+  flex: 0 0 auto;
+  min-height: 520px;
+}
+.paper-shell.is-arena .paper-chart-body {
+  min-height: 220px;
+}
+.paper-shell.is-arena .paper-blotter-card .paper-scroll {
+  max-height: 290px;
+}
+.paper-shell.is-arena .paper-log-body {
+  max-height: 500px;
+}
+.apple .card.paper-promo-banner {
+  flex: 0 0 auto;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  background: linear-gradient(135deg, rgba(22, 135, 93, 0.06), rgba(0, 113, 227, 0.05));
+  border-color: rgba(22, 135, 93, 0.25);
+}
+.paper-promo-body {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.paper-promo-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+.apple .card.paper-cf-bar {
+  flex: 0 0 auto;
+  padding: 12px 16px;
+}
+.paper-arena-overview {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 12px;
+  align-items: stretch;
+}
+.apple .card.paper-arena-chart {
+  display: flex;
+  flex-direction: column;
+  min-height: 220px;
+}
+.paper-arena-chart-body {
+  flex: 1 1 auto;
+  height: 205px;
+  min-height: 185px;
+}
+.apple .card.paper-arena-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 270px;
+  overflow: hidden;
+}
+.paper-arena-row {
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.paper-arena-row:hover {
+  background: rgba(0, 0, 0, 0.025);
+}
+.paper-arena-row.is-selected {
+  background: rgba(0, 113, 227, 0.06);
+}
+.paper-arena-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.paper-arena-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+}
+.paper-grad-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 128px;
+}
+.paper-grad-text {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.paper-grad-bar {
+  display: block;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: #ececf0;
+  overflow: hidden;
+}
+.paper-grad-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+@media (max-width: 1080px) {
+  .paper-arena-overview { grid-template-columns: minmax(0, 1fr); }
 }
 .paper-shell > .pagehead {
   flex: 0 0 auto;
@@ -908,6 +1037,37 @@ html:has(dialog:modal) { overflow: hidden; }
 .apple .radar-vix-delta .muted { font-size: 10px; }
 .apple .radar-vix-spark { flex: 1 1 0; min-width: 36px; }
 .apple .radar-vix-spark .trend { min-width: 0; }
+.apple .nt-verdict {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.apple .nt-verdict-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.apple .nt-verdict-title { font-size: 15px; font-weight: 650; letter-spacing: -.02em; }
+.apple .nt-verdict-title.entry { color: var(--up); }
+.apple .nt-verdict-title.exit { color: var(--down); }
+.apple .nt-meter-bar {
+  display: flex; height: 7px; border-radius: 999px; overflow: hidden;
+  background: rgba(0, 0, 0, .06); gap: 1px;
+}
+.apple .nt-meter-entry { background: #d93025; transition: width .24s ease; }
+.apple .nt-meter-exit { background: #16875d; transition: width .24s ease; }
+.apple .nt-meter-labels {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.apple .nt-factors {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px;
+}
+.apple .nt-factor {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 8px; border-radius: 8px; font-size: 11px;
+  background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+}
+.apple .nt-factor b { color: var(--fg); font-weight: 600; }
 @media (prefers-reduced-motion: reduce) {
   .apple .radar-note > summary::before { transition: none; }
+  .apple .nt-meter-entry, .apple .nt-meter-exit { transition: none; }
 }

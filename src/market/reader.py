@@ -305,6 +305,12 @@ def _load_adjusted_panel(data, dataset, *, factor_start, factor_end, code_change
     if all(col in selected.schema.names for col in needed_cols):
         selected = selected.select(list(needed_cols))
     connection = duckdb.connect()
+    try:
+        from storage import configure_duckdb
+        spill = Path(data.root) / 'temp' if getattr(data, 'root', None) else None
+        configure_duckdb(connection, temp_directory=spill)
+    except Exception:  # noqa: BLE001
+        pass
     connection.register('raw_bars', selected)
     del selected
     try:
@@ -1017,20 +1023,34 @@ def _load_dataset(data, query):
         field_data={name:np.full(panel.raw_close.shape,np.nan) for name in extra}
         if daily_extra:
             import pyarrow.compute as pc
-            columns=['code','date',*sorted({spec['column'] for spec in daily_extra.values()})]
-            definition = data.definition(bars_dir[5:])
-            def day_value(day):
-                return day if definition.columns['date'] == 'DATE' else day.isoformat()
+            factors_dir = None
+            try:
+                cand = data.source(f'{query.dataset}_factors', 'bars')
+                if cand and cand != bars_dir:
+                    factors_dir = cand
+            except (DataError, KeyError, AttributeError):
+                factors_dir = None
+            bars_def = data.definition(bars_dir[5:])
+            factors_def = data.definition(factors_dir[5:]) if factors_dir else None
+            codes={normalize_security_id(symbol):i for i,symbol in enumerate(panel.symbols)}
+            n_days=len(panel.calendar)
+            date_pa=pa.array([day.isoformat() for day in panel.calendar],type=pa.string())
             aliases=sorted({alias for code in panel.symbols for alias in (code,normalize_security_id(code))})
-            table=data.table(bars_dir, columns=columns, filters=(Filter('code','in',aliases),
-                Filter('date','ge',day_value(panel.calendar[0])),Filter('date','le',day_value(panel.calendar[-1]))))
-            for name,spec in daily_extra.items():
-                kind=table.schema.field(spec['column']).type
-                if not (pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_decimal(kind)):
-                    raise ValueError('declared field column must be numeric: '+name)
-            if table.num_rows > 0:
-                codes={normalize_security_id(symbol):i for i,symbol in enumerate(panel.symbols)}
-                n_days=len(panel.calendar)
+            def _load_extra_source(src_ref, src_def, subset_extra, *, strict_missing):
+                if not subset_extra:
+                    return
+                columns=['code','date',*sorted({spec['column'] for spec in subset_extra.values()})]
+                day_val = lambda day: day if src_def.columns['date'] == 'DATE' else day.isoformat()
+                flt = [Filter('date','ge',day_val(panel.calendar[0])), Filter('date','le',day_val(panel.calendar[-1]))]
+                if len(aliases) <= 256:
+                    flt.insert(0, Filter('code','in',aliases))
+                table=data.table(src_ref, columns=columns, filters=tuple(flt))
+                for name,spec in subset_extra.items():
+                    kind=table.schema.field(spec['column']).type
+                    if not (pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_decimal(kind)):
+                        raise ValueError('declared field column must be numeric: '+name)
+                if table.num_rows == 0:
+                    return
                 code_dict=table.column('code').combine_chunks().dictionary_encode()
                 dict_vals=code_dict.dictionary.to_pylist()
                 mapped=np.full(len(dict_vals),-1,dtype=np.int32)
@@ -1041,31 +1061,47 @@ def _load_dataset(data, query):
                             mapped[idx]=row_i
                 code_null=code_dict.indices.is_null().to_numpy(zero_copy_only=False)
                 row_idx=mapped[code_dict.indices.fill_null(0).to_numpy(zero_copy_only=False)]
-                if code_null.any() or (row_idx < 0).any():
-                    raise ValueError('numeric field row outside selected price scope')
-                date_pa=pa.array([day.isoformat() for day in panel.calendar],type=pa.string())
                 date_col=table.column('date').combine_chunks()
                 if not pa.types.is_string(date_col.type):
                     date_col=pc.cast(date_col,pa.string())
                 col_idx_pa=pc.index_in(date_col,value_set=date_pa)
-                if col_idx_pa.null_count:
-                    raise ValueError('numeric field row outside selected price scope')
-                col_idx=col_idx_pa.to_numpy(zero_copy_only=False)
+                if len(aliases) <= 256:
+                    if code_null.any() or (row_idx < 0).any() or col_idx_pa.null_count:
+                        raise ValueError('numeric field row outside selected price scope')
+                    col_idx=col_idx_pa.to_numpy(zero_copy_only=False)
+                    keep = None
+                else:
+                    col_valid = ~col_idx_pa.is_null().to_numpy(zero_copy_only=False)
+                    col_idx = col_idx_pa.fill_null(0).to_numpy(zero_copy_only=False)
+                    keep = (~code_null) & (row_idx >= 0) & col_valid
+                    if not keep.any():
+                        return
+                    row_idx, col_idx = row_idx[keep], col_idx[keep]
                 flat=row_idx.astype(np.int64)*n_days+col_idx.astype(np.int64)
                 if np.unique(flat).size != flat.size:
                     raise ValueError('duplicate numeric field security/date')
-                for name,spec in daily_extra.items():
+                for name,spec in subset_extra.items():
                     col=table.column(spec['column']).combine_chunks()
                     v_null=col.is_null().to_numpy(zero_copy_only=False)
                     f64=col if pa.types.is_float64(col.type) else pc.cast(col,pa.float64())
                     vals=f64.to_numpy(zero_copy_only=False)
+                    if keep is not None:
+                        v_null, vals = v_null[keep], vals[keep]
                     bad=v_null | (~np.isfinite(vals))
-                    if bad.any():
+                    if strict_missing and bad.any():
                         bad_pos=int(np.flatnonzero(bad)[0])
                         bad_code=normalize_security_id(panel.symbols[int(row_idx[bad_pos])])
                         bad_day=panel.calendar[int(col_idx[bad_pos])]
                         raise ValueError(f'numeric field missing/nonfinite: {name}, {bad_code}, {bad_day}')
-                    field_data[name][row_idx,col_idx]=vals
+                    ok = ~bad
+                    if ok.any():
+                        field_data[name][row_idx[ok],col_idx[ok]]=vals[ok]
+            bars_extra = {n: s for n, s in daily_extra.items() if s['column'] in bars_def.columns}
+            sidecar_extra = ({n: s for n, s in daily_extra.items() if s['column'] in factors_def.columns}
+                             if factors_def is not None else {})
+            _load_extra_source(bars_dir, bars_def, bars_extra, strict_missing=not sidecar_extra)
+            if factors_dir is not None and sidecar_extra:
+                _load_extra_source(factors_dir, factors_def, sidecar_extra, strict_missing=False)
             for name in daily_extra:
                 if np.any(np.isfinite(panel.raw_close)&~np.isfinite(field_data[name])):
                     raise ValueError('numeric field lacks aligned observed price rows: '+name)

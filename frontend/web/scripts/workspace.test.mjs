@@ -75,6 +75,8 @@ test('the data page observes one stream and writes only after user events', asyn
   go({name:'data'});
   let tree=f.render();
   assert.match(tree.html,/系统日志/);
+  assert.ok(tree.html.includes('aria-label="系统健康总览"'),'top-level health verdict banner must be visible');
+  assert.match(tree.html,/全系统运行正常|系统存在/);
   assert.match(tree.html,/自动续采未开启/);
   assert.match(tree.html,/策略研究 · 回测/);
   assert.match(tree.html,/1,202/);
@@ -231,7 +233,7 @@ test('the sidebar lists destinations, and creating or opening a run is not one',
   go({name:'radar'});
   assert.deepEqual(routeNow(),{name:'radar'});
   assert.match(f.render().html,/<h1>雷达<\/h1>/);
-  const dailyLink=find(f.render(),'国家队入场');
+  const dailyLink=find(f.render(),'国家队进出场');
   assert.equal(dailyLink.href,'#/radar/daily');
   go({name:'radarTarget',target:'daily'});
   assert.deepEqual(routeNow(),{name:'radarTarget',target:'daily'});
@@ -627,4 +629,110 @@ test('factor configuration crosses the display boundary only with valid choices'
   await send({action:'rollback',archive_id:'prior'});
   assert.deepEqual(f.calls.map(c=>c.data),[input,{action:'reset'},{action:'rollback',archive_id:'prior'}]);
  }finally{f.core.dispose()}
+});
+
+test('paper dual-track renders standby live account, promotion approval banner and parallel arena horse race', async()=>{
+ const grad={stage:'incubating',ready:false,disqualified:false,progress:0.25,rebalance_days:5,configured_rebalance_days:5,observed_rebalance_days:null,frequency_label:'周频',days:15,min_days:63,rebalances:3,min_rebalances:12,total_return:0.032,max_drawdown:-0.012,mdd_limit:0.2,sharpe:1.4,avg_drift_bps:8.5,drift_samples:3,gates:{duration:false,fidelity:true,risk:true,performance:true},blockers:[]};
+ const arenaA={arena_id:'alpha158',ledger_id:'arena:alpha158',label:'alpha158_dynamic_ridge',arena_status:'active',strategy:'plugins.strategies.alpha158_dynamic_ridge',config:'configs/a.json',paper_start:'2026-12-16',days:15,initial_cash:1_000_000,today:{at:'2026-12-18',equity:1_032_000,cash:100_000,positions:{},nav:1.032},change_pct:0.01,since_start_pct:0.032,graduation:grad,curve:[{at:'2026-12-16',equity:1_000_000,nav:1},{at:'2026-12-18',equity:1_032_000,nav:1.032}]};
+ const arenaB={...arenaA,arena_id:'mf_quad',ledger_id:'arena:mf_quad',label:'multi_factor (dedup_12_ml · macro_quad_vol)',graduation:{...grad,days:63,rebalances:12,progress:1,ready:true,stage:'graduated'}};
+ const liveReport={
+  mode:'live',ledger_id:'live',status:'standby',idle_policy:'cash',strategy:null,config:null,
+  paper_start:'2026-12-18',initial_cash:1_000_000,baseline:1_000_000,units:1_000_000,nav:1.0,twr_pct:0,net_invested:1_000_000,total_pnl:0,cashflows:[],
+  rows:[{at:'2026-12-18',equity:1_000_000,cash:1_000_000,positions:{},units:1_000_000,nav:1.0,source:'standby_cash'}],
+  today:{at:'2026-12-18',equity:1_000_000,cash:1_000_000,positions:{},nav:1.0},previous:null,plan:null,change:null,change_pct:null,since_start_pct:0,days:1,
+  workspace:{selected_ledger:'live',live:{status:'standby',strategy:null},arenas:[arenaB,arenaA],pending_promotion:{arena_id:'mf_quad',label:arenaB.label,strategy:arenaB.strategy,config:arenaB.config,proposed_at:'2026-12-18T17:00:00Z',reason:'周频满 63 交易日全部达标',graduation:arenaB.graduation}},
+ };
+ const f=fixture({'paper.report':liveReport,'paper.select':{live:{}}});
+ try{
+  go({name:'paper'});
+  await f.read('apple:paper','paper.report',{});
+  let tree=f.render();
+  assert.match(tree.html,/纯现金待命/);
+  assert.match(tree.html,/确认切入真正实盘/);
+  assert.match(tree.html,/模拟实盘 \(2\)/);
+  find(tree,'确认切入真正实盘').onClick();
+  await settle();
+  assert.deepEqual(f.calls.find(c=>c.operation==='paper.select')?.data,{action:'promote_confirm',arena_id:'mf_quad'});
+
+  // Render arena horse-race view
+  const fArena=fixture({'paper.report':{...liveReport,mode:'arena',status:'active',strategy:arenaB.strategy,label:arenaB.label,graduation:arenaB.graduation,workspace:{...liveReport.workspace,selected_ledger:'arena:mf_quad'}}});
+  try{
+   await fArena.read('apple:paper','paper.report',{});
+   const arenaHtml=fArena.render().html.replaceAll('<!-- -->','');
+   assert.match(arenaHtml,/并行策略净值赛马/);
+   assert.match(arenaHtml,/63\/63 日/);
+   assert.match(arenaHtml,/15\/63 日/);
+   assert.match(arenaHtml,/已毕业/);
+  }finally{fArena.core.dispose()}
+ }finally{go({name:'market'});f.core.dispose()}
+});
+
+test('radar renders entry/exit confidence meter and ECharts red/green volume bars',async()=>{
+ const day='2026-12-23', prior='2026-12-22';
+ const buyJudge={direction:'entry',waveform:'impulse',entry_confidence:88,exit_confidence:4,neutral_confidence:8,confidence:88,
+  verdict_label:'高确信度 · 国家队进场（88%）',basis:'daily+intraday+shares',summary:'高确信度进场',
+  factors:[{label:'成交量形态',score:88,detail:'尖峰脉冲（下跌日放量托底）'},{label:'交易所份额核验',score:92,detail:'沪市宽基份额 当日 +42.7 亿份'}]};
+ const sellJudge={direction:'exit',waveform:'plateau',entry_confidence:6,exit_confidence:76,neutral_confidence:18,confidence:76,
+  verdict_label:'高确信度 · 国家队离场（76%）',basis:'daily',summary:'高确信度离场',factors:[]};
+ const dayRow={date:day,verdict:'signal',funds:[{code:'sh.510300',name:'沪深300ETF',amount:160e8,baseline:60e8,ratio:2.67,year_pct:0.96,active:true,return_pct:-0.016,sign:-1}],
+  reason:'6/12 同步放量',active_count:6,scored:12,total_amount:600e8,total_all_amount:820e8,baseline_all_amount:400e8,guard_baseline:380e8,basket_return:-0.016,basket_ratio:2.05,sign:-1,waveform:'impulse',judgment:buyJudge};
+ const priorRow={...dayRow,date:prior,basket_return:0.004,sign:1,waveform:'plateau',waveform_info:{waveform:'plateau',plateau_days:10,cv_10d:0.21,plateau_ratio:1.95,elev_10d:0.9},judgment:sellJudge};
+ const intra={date:day,state:'signal',signal:true,burst_count:6,scored_count:12,
+  shares:{date:day,total_yi:3920.9,delta_1d_yi:42.7,delta_5d_yi:97.3,by_code_delta_yi:{'sh.510300':37.4}},
+  judgment:buyJudge,items:[{
+  code:'sh.510300',name:'沪深300ETF',at:'20261223141000000',amount:160e8,ratio:1.35,residual_share:0.35,status:'surge',
+  window_return:0.0042,window:[0,2],
+  series:[
+   {at:'20261223140500000',amount:2e8,open:4.0,close:4.01,vwap:4.005,sign:1},
+   {at:'20261223141000000',amount:12e8,open:4.01,close:4.03,vwap:4.018,sign:1},
+   {at:'20261223141500000',amount:4e8,open:4.03,close:4.02,vwap:4.019,sign:-1},
+  ]}]};
+ const chinaBoard={ids:['china_pulse'],cards:[{id:'china_pulse',title:'国内政策与 A 股温度',hint:'A股宽度',state:'clear',summary:'中性',note:'说明',as_of:day,events:[],metrics:[
+  {key:'cn_turnover',label:'全市场日成交额',unit:'万亿',source:'本地 cn_a',as_of:day,level:1.82,change:0.12,pct:0.88,regime:'常态',state:'clear',chart:'volume_bar',available:true,
+   days:[{date:prior,close:1.70,pct:0.7,sign:-1,adv_pct:35},{date:day,close:1.82,pct:0.88,sign:1,adv_pct:68}]}
+ ]}]};
+ const f=fixture({
+  'radar.flow':{state:'signal',as_of:day,watermark:day,items:[],judgment:buyJudge},
+  'radar.intraday':intra,
+  'radar.scan':{as_of:null,items:[],total_count:1773,surge_count:0},
+  'radar.daily':{state:'signal',watermark:day,as_of:day,days:[dayRow,priorRow]},
+  'radar.board':chinaBoard,
+ });
+ try{
+  go({name:'radar'});
+  await f.read('apple:radar:flow','radar.flow');
+  await f.read('apple:radar:intraday:'+day,'radar.intraday',{day});
+  await f.read('apple:radar:scan','radar.scan',{summary_only:true});
+  const overviewHtml=f.render().html.replaceAll('<!-- -->','');
+  assert.match(overviewHtml,/高确信度 · 国家队进场（88%）/);
+  assert.match(overviewHtml,/进场 88%/);
+  assert.match(overviewHtml,/离场 4%/);
+  assert.match(overviewHtml,/1773 只监测中/);
+
+  go({name:'radarTarget',target:'daily'});
+  await f.read('apple:radar:daily','radar.daily',{days:40});
+  const dailyTree=f.render();
+  const dailyOpt=dailyTree.nodes.find(n=>n.props.option)?.props.option;
+  assert.equal(dailyOpt.series[0].type,'bar');
+  assert.equal(dailyOpt.series[0].data[0].itemStyle.color,'#d93025');
+  assert.equal(dailyOpt.series[0].data[1].itemStyle.color,'#16875d');
+  assert.ok(dailyOpt.series[0].markArea.data.length===1);
+  assert.match(dailyTree.html.replaceAll('<!-- -->',''),/离场 76%/);
+
+  go({name:'radarTarget',target:day});
+  const dayTree=f.render();
+  const intraOpt=dayTree.nodes.find(n=>n.props.option)?.props.option;
+  assert.ok(intraOpt.series.some(s=>s.type==='bar'&&s.name==='5分钟成交额'));
+  assert.ok(intraOpt.series.some(s=>s.type==='line'&&s.name==='均价'));
+  assert.match(dayTree.html.replaceAll('<!-- -->',''),/交易所份额核验/);
+  assert.match(dayTree.html.replaceAll('<!-- -->',''),/份额 \+37\.4 亿份/);
+
+  go({name:'radarTarget',target:'china_pulse'});
+  await f.read('apple:radar:board:china_pulse','radar.board',{id:'china_pulse'});
+  const macroTree=f.render();
+  const macroOpt=macroTree.nodes.find(n=>n.props.option)?.props.option;
+  assert.equal(macroOpt.series[0].type,'bar');
+  assert.equal(macroOpt.series[0].data[0].itemStyle.color,'rgba(22,135,93,0.68)');
+  assert.equal(macroOpt.series[0].data[1].itemStyle.color,'#d93025');
+ }finally{go({name:'market'});f.core.dispose()}
 });

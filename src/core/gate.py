@@ -9,10 +9,11 @@
 from __future__ import annotations
 
 import ast
+import http.client
 import importlib.util
 import json
 import os
-import urllib.request
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
@@ -209,11 +210,21 @@ def statistical_gate(run_id: str, *, endpoint: str = "http://127.0.0.1:8000/api/
         "schema": "urn:lianghua:ui:input:research.validation:v1",
         "data": {"id": run_id},
     }).encode("utf-8")
-    req = urllib.request.Request(
-        endpoint, data=body, headers={"Content-Type": "application/json"}, method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        messages = json.loads(resp.read().decode("utf-8"))
+    parts = urlsplit(endpoint)
+    conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    path = parts.path + (f"?{parts.query}" if parts.query else "")
+    conn = conn_cls(parts.hostname, parts.port, timeout=timeout)
+    try:
+        conn.request("POST", path, body=body, headers={
+            "Content-Type": "application/json", "Content-Length": str(len(body)),
+        })
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        if resp.status >= 400:
+            raise RuntimeError(f"research.validation HTTP {resp.status}: {raw[:200]}")
+        messages = json.loads(raw)
+    finally:
+        conn.close()
     if not messages or messages[0].get("kind") == "problem":
         raise RuntimeError(f"research.validation failed: {messages}")
     data = messages[0]["data"]

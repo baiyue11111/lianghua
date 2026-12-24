@@ -109,6 +109,13 @@ class ServiceTests(unittest.TestCase):
             self.assertTrue(config['RunAtLoad'])
             self.assertTrue(config['KeepAlive'])
 
+            feishu_cfg = plistlib.loads(build(root, feishu=True))
+            self.assertEqual(feishu_cfg['Label'], 'org.lianghua.feishu')
+            self.assertEqual(feishu_cfg['ProgramArguments'],
+                             [str(root / '.venv/bin/python'), '-u', str(root / 'src/feishu_bridge.py')])
+            self.assertTrue(feishu_cfg['RunAtLoad'])
+            self.assertTrue(feishu_cfg['KeepAlive'])
+
     def test_ensure_reuses_a_port_only_when_it_passes_the_serving_predicate(self):
         # A socket accept is not a health check. The launcher used to adopt
         # whatever answered on 8000 and print "复用现有进程", so a backend whose
