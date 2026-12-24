@@ -75,6 +75,8 @@ test('the data page observes one stream and writes only after user events', asyn
   go({name:'data'});
   let tree=f.render();
   assert.match(tree.html,/系统日志/);
+  assert.ok(tree.html.includes('aria-label="系统健康总览"'),'top-level health verdict banner must be visible');
+  assert.match(tree.html,/全系统运行正常|系统存在/);
   assert.match(tree.html,/自动续采未开启/);
   assert.match(tree.html,/策略研究 · 回测/);
   assert.match(tree.html,/1,202/);

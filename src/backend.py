@@ -623,6 +623,7 @@ class Research:
         self.data = data
         self._legacy_cache = None
         self._header_cache: dict[str, dict] = {}
+        self._console_count_cache: tuple[float, dict] | None = None
         for table in self.tables:
             data.define(table)
 
@@ -730,6 +731,7 @@ class Research:
                     for column, kind in definition.columns.items()} for row in rows]
         self.data.write(TableWrite(name, pa.Table.from_pylist(encoded), on_conflict=on_conflict))
         if name == 'runs':
+            self._console_count_cache = None
             headers = [self._header_row(row) for row in rows]
             for h in headers:
                 self._header_cache[h['run_id']] = h
@@ -1281,16 +1283,16 @@ class Research:
         return result
 
     def console(self):
-        """Cheap attempt counts for the live card.
-
-        The full attempt index reads every manifest in the legacy directory.
-        That belongs to ``research.runs``; a one-second stream only needs the
-        counts, so it asks the lake for a count and the directory for entries.
-        """
+        """Cheap attempt counts for the live card (15s TTL, invalidated on runs write)."""
+        now = time.monotonic()
+        if self._console_count_cache is not None and now - self._console_count_cache[0] < 15.0:
+            return dict(self._console_count_cache[1])
         lake = self.data.scan(SQLQuery('SELECT count(*) AS n FROM runs')).table.to_pylist()[0]['n']
         folder = self._legacy()
         archived = sum(1 for item in folder.iterdir() if item.is_dir()) if folder else 0
-        return {'lake': lake, 'archived': archived, 'total': lake + archived}
+        out = {'lake': lake, 'archived': archived, 'total': lake + archived}
+        self._console_count_cache = (now, out)
+        return dict(out)
 
     def detail(self, identity, offset=0, limit=50):
         if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 0:
@@ -1465,6 +1467,12 @@ def build_backend(root: Path) -> Protocol:
         ("research", "策略研究 · 回测", "research.runs", backtests.console),
         ("radar", "国家队雷达", "radar.flow", radar.console),
     ))
+    commands._console = (
+        *commands._console[:2],
+        ("paper", "模拟实盘 · 自动巡检", "paper.report", commands.paper_console),
+        *commands._console[2:],
+        ("runtime", "运行环境 · 守护进程", "service.info", commands.runtime_console),
+    )
     backtests.set_on_complete(commands.schedule_auto_reconcile)
     return Protocol(Modules(backtests, backtests, CollectionPort(sources_port), views, commands, radar))
 
@@ -1891,6 +1899,10 @@ class CommandPort:
         self._paper_quote_cache: tuple[float, tuple[str, ...], dict[str, dict]] = (0.0, (), {})
         self._quote_fetcher = None
         self._recorded = set()
+        self._events_cache: tuple[int, list[dict]] | None = None
+        self._paper_console_cache: tuple[float, list[dict]] | None = None
+        self._runtime_console_cache: tuple[float, list[dict]] | None = None
+        self._latest_cn_a_cache: tuple[float, str | None] | None = None
         self._define_events()
 
     # One append-only fact table for the whole system. Module events and read
@@ -1951,21 +1963,16 @@ class CommandPort:
         new = [row for row in rows if row['event_id'] not in self._recorded]
         if new:
             self._data.put_rows('system_events', new, keys=('event_id',), on_conflict='skip')
+            self._events_cache = None
         self._recorded = {row['event_id'] for row in rows}
 
     def _stored_events(self, limit):
-        """Newest facts from the shared table, or None when no store is present."""
+        """Newest facts from the shared table (cached in memory until new events land)."""
         if self._data is None:
             return None
+        if self._events_cache is not None and self._events_cache[0] >= limit:
+            return list(self._events_cache[1][:limit])
         try:
-            # Read a window by write order, then order by when it happened.
-            # `rowid` alone was never an ordering: one insert is a set
-            # operation, so a batch of two events came back in whatever order
-            # the planner chose and the newest line could sit anywhere. The
-            # instant is the one axis a log has. Ordering in Python also lets
-            # rows written before the clock was unified -- still carrying a
-            # "+00:00" suffix that sorts wrongly as text -- land in the right
-            # place instead of waiting for a migration.
             sql = ('SELECT payload FROM lake.main.system_events '
                    'ORDER BY rowid DESC LIMIT ?')
             rows = self._data.scan(SQLQuery(sql, (limit * 4,))).table.to_pylist()
@@ -1974,7 +1981,257 @@ class CommandPort:
         events = [{**payload, 'at': self._instant(payload.get('at'))}
                   for payload in (json.loads(row['payload']) for row in rows)]
         events.sort(key=lambda event: event['at'], reverse=True)
-        return events[:limit]
+        bounded = events[:limit]
+        self._events_cache = (limit, bounded)
+        return list(bounded)
+
+    @staticmethod
+    def _process_rss_mb() -> float | None:
+        """Read current live process RSS in MB in ~0.2ms with zero subprocesses."""
+        import ctypes, sys as _sys
+        if _sys.platform == 'darwin':
+            try:
+                class _MachTaskBasicInfo(ctypes.Structure):
+                    _fields_ = [
+                        ("virtual_size", ctypes.c_uint64),
+                        ("resident_size", ctypes.c_uint64),
+                        ("resident_size_max", ctypes.c_uint64),
+                        ("user_time", ctypes.c_uint32 * 2),
+                        ("system_time", ctypes.c_uint32 * 2),
+                        ("policy", ctypes.c_int32),
+                        ("suspend_count", ctypes.c_int32),
+                    ]
+                libc = ctypes.CDLL(None)
+                info = _MachTaskBasicInfo()
+                count = ctypes.c_uint32(ctypes.sizeof(info) // 4)
+                if libc.task_info(libc.mach_task_self(), 20, ctypes.byref(info), ctypes.byref(count)) == 0:
+                    return round(info.resident_size / (1024 * 1024), 1)
+            except Exception:
+                return None
+        try:
+            statm = Path('/proc/self/statm').read_text(encoding='utf-8').split()
+            if len(statm) >= 2:
+                return round(int(statm[1]) * os.sysconf('SC_PAGE_SIZE') / (1024 * 1024), 1)
+        except OSError:
+            pass
+        return None
+
+    def _cached_latest_cn_a(self) -> str | None:
+        now = time.monotonic()
+        if self._latest_cn_a_cache is not None and now - self._latest_cn_a_cache[0] < 60.0:
+            return self._latest_cn_a_cache[1]
+        day = None
+        if self._data is not None:
+            try:
+                day = self._latest_dataset_session("cn_a")
+            except Exception:
+                day = None
+        self._latest_cn_a_cache = (now, day)
+        return day
+
+    def paper_console(self) -> list[dict]:
+        """First-class Control Room health card for Real Live, Paper Arenas & Walk-Forward reconcile."""
+        now = time.monotonic()
+        if self._paper_console_cache is not None and now - self._paper_console_cache[0] < 5.0:
+            return self._paper_console_cache[1]
+
+        live = paper.report(self._root, ledger_id="live")
+        arenas = paper.list_arenas(self._root, include_rows=False)
+        rec = paper.read_reconcile_state(self._root)
+        job = dict(self._paper_job)
+        latest_cn_a = self._cached_latest_cn_a()
+
+        has_any = bool(live.get("rows") or arenas or rec or job.get("status") not in (None, "idle"))
+        if not has_any:
+            card = [{
+                "key": "paper", "label": "模拟实盘 · 自动巡检", "level": "idle",
+                "summary": "模拟实盘尚未开户",
+                "facts": [{"label": "真正实盘", "value": "未初始化"}, {"label": "模拟赛马", "value": "0 个运行中"}],
+                "events": [], "detail": "paper.report",
+            }]
+            self._paper_console_cache = (now, card)
+            return card
+
+        active_arenas = [a for a in arenas if a.get("arena_status", "active") == "active"]
+        disqualified = [a for a in arenas if a.get("arena_status") == "disqualified"]
+        errors: list[str] = []
+        warnings: list[str] = []
+
+        if isinstance(rec, dict) and rec.get("ok") is False:
+            errors.append(f"自动巡检失败：{str(rec.get('error') or '未知错误')[:100]}")
+        if job.get("status") in ("failed", "partial") or job.get("error"):
+            errors.append(f"模拟盘任务异常：{str(job.get('error') or job.get('status'))[:100]}")
+
+        missing_cfgs = [
+            a["arena_id"] for a in active_arenas
+            if not a.get("config") or not (self._root / str(a["config"])).is_file()
+        ]
+        if missing_cfgs:
+            errors.append(f"缺失策略配置：{', '.join(missing_cfgs[:3])}")
+
+        # Freshness SLI: active arenas should not lag behind latest cn_a session after 21:00 CST or >1 day
+        arena_days = [str((a.get("today") or {}).get("at") or "") for a in active_arenas if (a.get("today") or {}).get("at")]
+        min_arena_day = min(arena_days) if arena_days else None
+        max_arena_day = max(arena_days) if arena_days else None
+        if latest_cn_a and min_arena_day and min_arena_day < latest_cn_a:
+            from zoneinfo import ZoneInfo
+            now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+            lag_days = (date.fromisoformat(latest_cn_a) - date.fromisoformat(min_arena_day)).days
+            if lag_days >= 2 or (now_sh.date().isoformat() == latest_cn_a and now_sh.strftime("%H:%M") >= "21:00"):
+                stale_names = [a["arena_id"] for a in active_arenas if str((a.get("today") or {}).get("at") or "") < latest_cn_a]
+                warnings.append(f"{len(stale_names)} 个模拟盘净值滞后（{min_arena_day} < 行情 {latest_cn_a}）")
+
+        if disqualified:
+            warnings.append(f"{len(disqualified)} 个模拟盘触发熔断淘汰")
+        promo = live.get("pending_promotion")
+        if isinstance(promo, dict) and promo.get("arena_id"):
+            warnings.append(f"有策略达到毕业标准待确认：{promo.get('label') or promo.get('arena_id')}")
+
+        if errors:
+            level = "error"
+            summary = errors[0] if len(errors) == 1 else f"{len(errors)} 项异常：{errors[0]}"
+        elif warnings:
+            level = "warn"
+            summary = warnings[0] if len(warnings) == 1 else f"{len(warnings)} 项注意：{warnings[0]}"
+        else:
+            level = "ok"
+            ms_txt = f" · 巡检 {rec['duration_ms']:.0f}ms" if isinstance(rec, dict) and rec.get("duration_ms") is not None else ""
+            summary = f"{len(active_arenas)} 个模拟盘运行正常{ms_txt}"
+
+        rec_val = "未运行"
+        rec_detail = None
+        if isinstance(rec, dict):
+            if rec.get("ok"):
+                ms = rec.get("duration_ms")
+                rec_val = f"正常（{ms:.0f}ms）" if isinstance(ms, (int, float)) else "正常"
+                rec_detail = str(rec.get("reason") or "")
+            else:
+                rec_val = "失败"
+                rec_detail = str(rec.get("error") or "")
+
+        facts: list[dict] = [
+            {"label": "真正实盘", "value": "运行中" if live.get("strategy") else "现金待命"},
+            {"label": "模拟赛马", "value": f"{len(active_arenas)} 个运行中"},
+            {"label": "净值水位", "value": max_arena_day or "—"},
+            {"label": "自动巡检", "value": rec_val, **({"detail": rec_detail} if rec_detail else {})},
+        ]
+        if errors:
+            facts.append({"label": "异常原因", "value": "；".join(errors)})
+        elif warnings:
+            facts.append({"label": "注意说明", "value": "；".join(warnings)})
+
+        events: list[dict] = []
+        if isinstance(rec, dict) and rec.get("updated_at") and (not rec.get("ok") or rec.get("arenas_enrolled")):
+            events.append({
+                "at": rec["updated_at"],
+                "label": "模拟实盘 · 自动巡检",
+                "detail": str(rec.get("error") or rec.get("reason") or ""),
+                "level": "ok" if rec.get("ok") else "error",
+            })
+        card = [{
+            "key": "paper", "label": "模拟实盘 · 自动巡检", "level": level,
+            "summary": summary, "facts": facts, "events": events, "detail": "paper.report",
+        }]
+        self._paper_console_cache = (now, card)
+        return card
+
+    def runtime_console(self) -> list[dict]:
+        """SRE runtime & meta-monitoring probe: DuckDB readiness, process RSS, disk free, Feishu heartbeat."""
+        import shutil
+        now = time.monotonic()
+        if self._runtime_console_cache is not None and now - self._runtime_console_cache[0] < 5.0:
+            return self._runtime_console_cache[1]
+
+        errors: list[str] = []
+        warnings: list[str] = []
+
+        # 1. DuckDB readiness probe (SELECT 1)
+        db_ok = True
+        if self._data is not None:
+            try:
+                probe = self._data.scan(SQLQuery("SELECT 1 AS ok")).table.to_pylist()
+                db_ok = bool(probe and probe[0].get("ok") == 1)
+            except Exception as exc:
+                db_ok = False
+                errors.append(f"DuckDB 不可用：{str(exc)[:80]}")
+        if not db_ok and not errors:
+            errors.append("DuckDB 探针未返回 1")
+
+        # 2. Live process RSS watchdog (protect 16GB macOS laptop before Jetsam kill)
+        rss_mb = self._process_rss_mb()
+        if rss_mb is not None:
+            if rss_mb >= 3200.0:
+                errors.append(f"后端内存过高（{rss_mb:.0f} MB ≥ 3200 MB）")
+            elif rss_mb >= 2200.0:
+                warnings.append(f"后端内存偏高（{rss_mb:.0f} MB）")
+
+        # 3. Local disk free space check
+        free_gb: float | None = None
+        try:
+            free_gb = round(shutil.disk_usage(self._root).free / (1024 ** 3), 1)
+            if free_gb < 3.0:
+                errors.append(f"磁盘剩余空间严重不足（仅 {free_gb} GB）")
+            elif free_gb < 10.0:
+                warnings.append(f"磁盘剩余空间偏低（{free_gb} GB）")
+        except OSError:
+            pass
+
+        # 4. Watch-the-Watcher: Feishu bridge heartbeat TTL (when configured/active)
+        hb = paper.read_feishu_heartbeat(self._root)
+        feishu_val = "未启用"
+        feishu_detail = None
+        if isinstance(hb, dict) and isinstance(hb.get("at"), (int, float)):
+            age = max(0, int(time.time() - float(hb["at"])))
+            ws_ok = bool(hb.get("ws_connected", True))
+            if age > 180:
+                feishu_val = f"失联 {age // 60} 分"
+                errors.append(f"飞书守护进程心跳超时（已失联 {age} 秒）")
+            elif not ws_ok:
+                feishu_val = "重连中"
+                warnings.append("飞书长连接断开重连中")
+            else:
+                feishu_val = f"在线（{age}秒前）"
+                if hb.get("pid"):
+                    feishu_detail = f"PID {hb['pid']}"
+        else:
+            # If installed as a LaunchAgent for this exact project, missing heartbeat is a warning.
+            plist = Path.home() / "Library" / "LaunchAgents" / "org.lianghua.feishu.plist"
+            try:
+                if plist.is_file() and str(self._root) in plist.read_text(encoding="utf-8", errors="ignore"):
+                    feishu_val = "等待心跳"
+                    warnings.append("飞书守护尚未上报心跳")
+            except OSError:
+                pass
+
+        if errors:
+            level = "error"
+            summary = errors[0] if len(errors) == 1 else f"{len(errors)} 项环境异常：{errors[0]}"
+        elif warnings:
+            level = "warn"
+            summary = warnings[0] if len(warnings) == 1 else f"{len(warnings)} 项环境注意：{warnings[0]}"
+        else:
+            level = "ok"
+            mem_txt = f"内存 {rss_mb:.0f} MB" if rss_mb is not None else "内存正常"
+            disk_txt = f" · 磁盘余 {free_gb:.1f} GB" if free_gb is not None else ""
+            summary = f"数据库就绪 · {mem_txt}{disk_txt}"
+
+        facts: list[dict] = [
+            {"label": "数据库探针", "value": "就绪" if db_ok else "异常"},
+            {"label": "后端内存", "value": f"{rss_mb:.0f} MB" if rss_mb is not None else "—"},
+            {"label": "磁盘可用", "value": f"{free_gb:.1f} GB" if free_gb is not None else "—"},
+            {"label": "飞书守护", "value": feishu_val, **({"detail": feishu_detail} if feishu_detail else {})},
+        ]
+        if errors:
+            facts.append({"label": "异常原因", "value": "；".join(errors)})
+        elif warnings:
+            facts.append({"label": "注意说明", "value": "；".join(warnings)})
+
+        card = [{
+            "key": "runtime", "label": "运行环境 · 守护进程", "level": level,
+            "summary": summary, "facts": facts, "events": [], "detail": "service.info",
+        }]
+        self._runtime_console_cache = (now, card)
+        return card
 
     def start(self):
         self._snapshot = self._read_console()
@@ -2514,6 +2771,7 @@ class CommandPort:
                 "reason": result.get("reason") if isinstance(result, dict) else error,
             }
             paper.save_reconcile_state(self._root, payload)
+            self._paper_console_cache = None
         except Exception:
             pass
 

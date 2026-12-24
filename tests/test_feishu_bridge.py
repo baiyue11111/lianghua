@@ -245,6 +245,27 @@ class FeishuBridgeTests(unittest.TestCase):
                     bridge.check_console_once()  # New outage after recovery triggers once again
                     self.assertEqual(m_send.call_count, 2)
 
+                # Dead-Man's-Switch: 3 consecutive backend unreachable polls trigger ONE outage alert + recovery card
+                with mock.patch.object(bridge.backend, "console_snapshot", side_effect=ConnectionRefusedError("down")):
+                    bridge.check_console_once()
+                    bridge.check_console_once()
+                    self.assertEqual(m_send.call_count, 2)
+                    bridge.check_console_once()  # 3rd failure trips Dead-Man's-Switch!
+                    bridge.check_console_once()  # Does not spam on 4th failure
+                    self.assertEqual(m_send.call_count, 3)
+
+                with mock.patch.object(bridge.backend, "console_snapshot", return_value=ok_snap):
+                    bridge.check_console_once()  # Recovery card fires once
+                    self.assertEqual(m_send.call_count, 4)
+
+                # Heartbeat file written cleanly for Control Room Watch-the-Watcher probe
+                bridge._ws_connected = True
+                bridge._write_heartbeat("ok")
+                from core.paper import read_feishu_heartbeat
+                hb = read_feishu_heartbeat(root)
+                self.assertIsNotNone(hb)
+                self.assertTrue(hb["ws_connected"])
+
     def test_preopen_reminder_fires_once_at_0915_only_when_orders_exist(self):
         from datetime import datetime
         from zoneinfo import ZoneInfo

@@ -377,12 +377,28 @@ class Collect:
             facts.append({'label': '进度停滞', 'value': detail})
         # One card owns both the schedule and the sources that feed it: they are
         # one subsystem, so splitting them into two cards only duplicated a lamp.
+        level = ('error' if errors
+                 else 'warn' if (stalled or blocked or pending) else 'ok' if enabled else 'idle')
+        prefix = '自动续采已开启' if enabled else '自动续采未开启'
+        if not markets:
+            summary = '未登记市场'
+        elif errors:
+            unique_errs = list(dict.fromkeys(errors))
+            head = unique_errs[0][:85]
+            err_txt = f'异常：{head}' if len(unique_errs) == 1 else f'{len(unique_errs)} 项异常：{head}'
+            summary = f'{prefix} · {err_txt}'
+        elif stalled:
+            summary = f'{prefix} · 进度停滞：{stalled[0][0]}（{stalled[0][1] // 60} 分钟无进展）'
+        elif blocked:
+            summary = f'{prefix} · {len(blocked)} 项阻塞'
+        elif pending:
+            summary = f'{prefix} · 待补 {sum(pending)} 条日线'
+        else:
+            summary = f'{prefix} · {len(sources)} 个数据源'
         return [{
             'key': 'collection', 'label': '行情采集 · 数据源',
-            'level': ('error' if errors
-                      else 'warn' if (stalled or blocked or pending) else 'ok' if enabled else 'idle'),
-            'summary': (('自动续采已开启' if enabled else '自动续采未开启')
-                        + f' · {len(sources)} 个数据源' if markets else '未登记市场'),
+            'level': level,
+            'summary': summary,
             'facts': facts if markets else [],
             'tasks': tasks,
             'events': events,

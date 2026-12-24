@@ -257,13 +257,24 @@ def create_app(backend: ui.BackendPort) -> FastAPI:
 
 
 async def console_events(read_state, tick: float = CONSOLE_TICK) -> AsyncIterable[bytes]:
-    """Send the current snapshot first, then forward newly published states."""
+    """Send the current snapshot first, then forward changed states (or 4s liveness heartbeats)."""
     sent_at = None
+    last_body: str | None = None
+    last_push_mono = 0.0
+    heartbeat_sec = 4.0
     while True:
         try:
             state = await read_state()
-            if state['at'] != sent_at:
-                sent_at = state['at']
+            at = state['at']
+            body_sig = json.dumps({k: v for k, v in state.items() if k != 'at'},
+                                  ensure_ascii=False, separators=(',', ':'), sort_keys=True)
+            now_mono = asyncio.get_running_loop().time()
+            changed = (body_sig != last_body) or (sent_at is None)
+            due_heartbeat = tick > 0 and (now_mono - last_push_mono) >= heartbeat_sec
+            if at != sent_at and (changed or due_heartbeat):
+                sent_at = at
+                last_body = body_sig
+                last_push_mono = now_mono
                 yield format_sse_event(
                     data_str=json.dumps(state, ensure_ascii=False, separators=(',', ':')),
                     event="console", id=str(int(sent_at * 1000)),

@@ -24,6 +24,7 @@ LIVE_LEDGER = Path("data") / "paper" / "live.json"
 ARENA_DIR = Path("data") / "paper" / "arenas"
 FROZEN_CONFIG_DIR = Path("data") / "paper" / "configs"
 RECONCILE_STATE = Path("data") / "paper" / "reconcile_state.json"
+FEISHU_HEARTBEAT = Path("data") / "paper" / "feishu_heartbeat.json"
 
 _ST_NAME_RE = re.compile(r"(?:^s?\*?(?:st|pt)|^退市|退$)", re.IGNORECASE)
 _ARENA_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
@@ -1498,6 +1499,39 @@ def save_reconcile_state(root: Path, state: dict) -> None:
 
 def read_reconcile_state(root: Path) -> dict | None:
     target = Path(root) / RECONCILE_STATE
+    if not target.is_file():
+        return None
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_feishu_heartbeat(root: Path, *, pid: int, ws_connected: bool, detail: str = "") -> None:
+    """Atomically record Feishu daemon heartbeat for Control Room meta-monitoring."""
+    import time as _time
+    target = Path(root) / FEISHU_HEARTBEAT
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "at": _time.time(),
+        "iso": datetime.now(timezone.utc).isoformat(),
+        "pid": int(pid),
+        "ws_connected": bool(ws_connected),
+        "detail": str(detail or "")[:200],
+    }
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.flush()
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def read_feishu_heartbeat(root: Path) -> dict | None:
+    target = Path(root) / FEISHU_HEARTBEAT
     if not target.is_file():
         return None
     try:

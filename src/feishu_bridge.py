@@ -632,6 +632,15 @@ class FeishuBridge:
         self.state_path = root / "data" / "feishu_state.json"
         self.state = self._load_state()
         self._api_client = None
+        self._backend_fail_streak = 0
+        self._ws_connected = False
+
+    def _write_heartbeat(self, detail: str = "") -> None:
+        try:
+            from core.paper import write_feishu_heartbeat
+            write_feishu_heartbeat(self.root, pid=os.getpid(), ws_connected=self._ws_connected, detail=detail)
+        except Exception:
+            pass
 
     def _load_state(self) -> dict:
         try:
@@ -715,27 +724,51 @@ class FeishuBridge:
         self.lane.submit(_run)
 
     def check_console_once(self) -> None:
-        """Edge-triggered console alert: notify strictly ONCE per new blocking fault."""
+        """Edge-triggered console alert + Dead-Man's-Switch when the backend itself goes silent."""
+        active = dict(self.state.get("active_alerts") or {})
+        dirty = False
         try:
             snap = self.backend.console_snapshot()
-        except Exception:
+        except Exception as exc:
+            self._backend_fail_streak += 1
+            if self._backend_fail_streak >= 3 and active.get("_backend_down") != "down":
+                self.send_card(build_alert_card(
+                    "后端服务失联",
+                    f"连续 {self._backend_fail_streak} 次无法连接后端（127.0.0.1:8000）",
+                    f"错误详情：{str(exc)[:180]}；请检查 org.lianghua.backend 守护进程或内存状态。",
+                ))
+                active["_backend_down"] = "down"
+                self.state["active_alerts"] = active
+                self._save_state()
             return
-        active, current, dirty = dict(self.state.get("active_alerts") or {}), {}, False
+
+        if self._backend_fail_streak >= 3 or "_backend_down" in active:
+            if "_backend_down" in active:
+                active.pop("_backend_down", None)
+                dirty = True
+                self.send_card(build_card(
+                    "后端服务已恢复", "green",
+                    "后端服务（127.0.0.1:8000）已恢复响应，中控台巡检恢复正常。",
+                    summary="后端服务已恢复正常",
+                ))
+        self._backend_fail_streak = 0
+
+        current = {}
         for mod in snap.get("modules") or []:
             key = str(mod.get("key") or "")
-            # Interactive research/backtest runs report directly to their caller; only background
-            # production daemons (collection / data / radar) should page the operator on Feishu.
+            # Interactive research/backtest runs report directly to their caller; all background
+            # production daemons (collection / data / paper / radar / runtime) page on error.
             if not key or key in ("service", "research") or mod.get("level") != "error":
                 continue
             detail = "；".join(f"{f['label']}={f['value']}" for f in (mod.get("facts") or [])
-                               if f.get("label") in ("异常原因", "阻塞") and f.get("value")) or str(mod.get("summary") or "未知异常")
+                               if f.get("label") in ("异常原因", "阻塞", "错误") and f.get("value")) or str(mod.get("summary") or "未知异常")
             if any(pat in detail.lower() for pat in self._NOISE):
                 continue
             current[key] = (sig := f"{key}:{detail[:120]}")
             if active.get(key) != sig:
                 self.send_card(build_alert_card(str(mod.get("label") or key), str(mod.get("summary") or ""), detail))
                 active[key], dirty = sig, True
-        for stale in [k for k in active if k not in current]:
+        for stale in [k for k in active if k != "_backend_down" and k not in current]:
             active.pop(stale, None)
             dirty = True
         if dirty:
@@ -819,6 +852,7 @@ class FeishuBridge:
         except Exception:
             pass
         while not self.stop_event.is_set():
+            self._write_heartbeat()
             self.check_console_once()
             self.check_paper_once()
             self.check_preopen_once()
@@ -908,6 +942,8 @@ class FeishuBridge:
         app_id, secret = get_key("feishu_app_id", root=self.root), get_key("feishu_app_secret", root=self.root)
         if not app_id or not secret:
             raise SystemExit("缺少飞书 App ID / App Secret：请在「设置 → API 密钥」填写后再启动。")
+        self._ws_connected = True
+        self._write_heartbeat("ws_starting")
         threading.Thread(target=self._monitor_loop, name="feishu-monitor", daemon=True).start()
         handler = (
             lark.EventDispatcherHandler.builder("", "")
@@ -916,7 +952,11 @@ class FeishuBridge:
             .build()
         )
         _log.info("量研飞书长连接 Sidecar 启动中 (app_id=%s...)", app_id[:8])
-        lark.ws.Client(app_id, secret, event_handler=handler, log_level=lark.LogLevel.INFO).start()
+        try:
+            lark.ws.Client(app_id, secret, event_handler=handler, log_level=lark.LogLevel.INFO).start()
+        finally:
+            self._ws_connected = False
+            self._write_heartbeat("ws_stopped")
 
 
 def main() -> None:

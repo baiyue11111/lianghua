@@ -352,7 +352,19 @@ html:has(dialog:modal) { overflow: hidden; }
    A viewport-height cap on the card ignored its offset below the header and
    pushed the bottom past the fold. */
 .content.console-page{height:calc(100vh - 56px);height:calc(100dvh - 56px);display:flex;flex-direction:column;padding-bottom:18px}
-.content.console-page>.pagehead{flex:0 0 auto;margin-bottom:16px}
+.content.console-page>.pagehead{flex:0 0 auto;margin-bottom:12px}
+.content.console-page>.console-verdict{flex:0 0 auto;margin-bottom:12px}
+.console-verdict{border-radius:12px;padding:10px 14px;border:1px solid #e5e5ea;background:#fff;display:grid;gap:8px}
+.console-verdict.ok{background:rgba(52,199,89,.06);border-color:rgba(52,199,89,.25)}
+.console-verdict.warn{background:rgba(255,159,10,.08);border-color:rgba(255,159,10,.32)}
+.console-verdict.error{background:rgba(255,59,48,.07);border-color:rgba(255,59,48,.3)}
+.console-verdict-head{display:flex;align-items:center;gap:8px;font-size:13px;color:#1d1d1f}
+.console-verdict-list{display:grid;gap:6px;padding-top:6px;border-top:1px solid rgba(0,0,0,.06)}
+.console-verdict-item{display:flex;align-items:center;gap:10px;font-size:12px;min-inline-size:0}
+.console-verdict-mod{font-weight:600;white-space:nowrap;color:#1d1d1f}
+.console-verdict-item.error .console-verdict-mod{color:#d70015}
+.console-verdict-item.warn .console-verdict-mod{color:#b25000}
+.console-verdict-msg{flex:1 1 auto;min-inline-size:0;color:#3a3a3c;overflow-wrap:anywhere}
 .content.console-page>.console-layout{flex:1 1 auto}
 .content.console-page>.console-adv{flex:0 0 auto;margin-top:12px}
 @media(min-width:1101px){.console-adv .adv-body{max-height:50dvh;overflow:auto}}

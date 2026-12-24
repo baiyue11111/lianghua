@@ -530,8 +530,10 @@ class ProtocolTests(unittest.TestCase):
                 result = asyncio.run(port.send(request))[0]
                 self.assertEqual(result.kind, 'resource')
                 modules = {row['key']: row for row in result.data['modules']}
-                self.assertEqual(list(modules), ['service', 'collection', 'data', 'research', 'radar'])
+                self.assertEqual(list(modules), ['service', 'collection', 'data', 'paper', 'research', 'radar', 'runtime'])
                 self.assertEqual(modules['service']['label'], '系统日志')
+                self.assertEqual(modules['paper']['level'], 'idle')
+                self.assertIn(modules['runtime']['level'], {'ok', 'warn'})
                 events = modules['service']['events']
                 event, = [item for item in events if item['label'] != '国家队雷达']
                 self.assertEqual(event, modules['collection']['events'][0])
@@ -663,6 +665,44 @@ class ProtocolTests(unittest.TestCase):
             service = data.scan(SQLQuery('SELECT service FROM system_events')).table.to_pylist()[0]['service']
             self.assertEqual(service, 'collection')
             data.close()
+
+    def test_paper_and_runtime_console_cards_surface_silent_faults(self):
+        import time as _time
+        from backend import CommandPort
+        from core import paper
+        from market import build_data
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = build_data(root)
+            self.addCleanup(data.close)
+            port = CommandPort(root, None, data)
+
+            # 1. Reconcile OOM failure immediately flips paper card to error with actionable summary
+            paper.save_reconcile_state(root, {
+                "trigger": "paper_auto_pre", "ok": False, "error": "OutOfMemoryException: 2.7 GiB",
+                "arenas_enrolled": [],
+            })
+            pcard = port.paper_console()[0]
+            self.assertEqual(pcard["level"], "error")
+            self.assertIn("自动巡检失败", pcard["summary"])
+            self.assertIn("2.7 GiB", pcard["summary"])
+
+            # 2. Stale Feishu daemon heartbeat immediately flips runtime card to error (Watch the Watcher)
+            hb_file = root / paper.FEISHU_HEARTBEAT
+            hb_file.parent.mkdir(parents=True, exist_ok=True)
+            hb_file.write_text(json.dumps({"at": _time.time() - 600, "pid": 99999, "ws_connected": True}), encoding="utf-8")
+            port._runtime_console_cache = None
+            rcard = port.runtime_console()[0]
+            self.assertEqual(rcard["level"], "error")
+            self.assertIn("飞书守护进程心跳超时", rcard["summary"])
+
+            # 3. Fresh heartbeat clears the Feishu error
+            paper.write_feishu_heartbeat(root, pid=12345, ws_connected=True)
+            port._runtime_console_cache = None
+            rcard_ok = port.runtime_console()[0]
+            self.assertIn(rcard_ok["level"], {"ok", "warn"})
+            self.assertNotIn("心跳超时", rcard_ok["summary"])
 
     def test_system_log_count_facts_keep_the_names_for_hover(self):
         from backend import CommandPort
